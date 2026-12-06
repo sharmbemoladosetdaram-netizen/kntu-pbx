@@ -1,0 +1,9 @@
+[freeswitch-sip]
+enabled = true
+filter = freeswitch-sip
+logpath = {{ freeswitch_sip_log_path }}
+maxretry = {{ fail2ban_sip_maxretry }}
+findtime = {{ fail2ban_sip_findtime }}
+bantime = {{ fail2ban_sip_bantime }}
+banaction = {{ fail2ban_sip_banaction }}
+action = {{ fail2ban_sip_action }}

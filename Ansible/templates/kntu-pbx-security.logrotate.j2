@@ -1,0 +1,16 @@
+{{ freeswitch_sip_log_path }} /var/log/fail2ban.log {
+    daily
+    rotate {{ security_log_rotate_days }}
+    missingok
+    notifempty
+    compress
+    delaycompress
+    sharedscripts
+    postrotate
+        if [ -f /run/fail2ban/fail2ban.pid ]; then
+            /usr/bin/fail2ban-client flushlogs >/dev/null 2>&1 || true
+        elif [ -f /var/run/fail2ban/fail2ban.pid ]; then
+            /usr/bin/fail2ban-client flushlogs >/dev/null 2>&1 || true
+        fi
+    endscript
+}

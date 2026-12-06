@@ -1,0 +1,5 @@
+[Definition]
+failregex = ^.*\[(?:WARNING|ERR|NOTICE)\].*sofia.*<HOST>.*(?:Authentication failed|SIP auth failure|auth failure|bad password|invalid user).*$
+            ^.*\[(?:WARNING|ERR|NOTICE)\].*sofia_reg.*<HOST>.*(?:failed|denied|unauthorized).*$
+            ^.*\[(?:WARNING|ERR|NOTICE)\].*sofia.*(?:REGISTER|INVITE).*from\s+<HOST>.*(?:401|403|407|rejected|forbidden).*$
+ignoreregex =
