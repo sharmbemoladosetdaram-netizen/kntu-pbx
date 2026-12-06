@@ -1,30 +1,52 @@
 ---
-- name: Install Podman, Podman Compose, and PowerShell
+- name: Install Podman, Podman Compose, PowerShell, and SIP Security Hardening
   hosts: pbx_servers
   become: true
 
+  vars:
+    freeswitch_sip_log_path: /var/log/freeswitch/freeswitch.log
+    fail2ban_sip_maxretry: 5
+    fail2ban_sip_findtime: 60
+    fail2ban_sip_bantime: 3600
+    # Change to "firewalld-rich-rule", "iptables-multiport", or "nftables-multiport" per host firewall
+    fail2ban_sip_banaction: nftables-multiport
+    fail2ban_sip_action: "%(banaction)s[name=freeswitch-sip, port=\"5060,5080,5061,5081\", protocol=udp]"
+    security_log_rotate_days: 14
+
   tasks:
-    - name: Install Podman and dependencies on Debian/Ubuntu
+    # --- Debian / Ubuntu packages ---
+    - name: Install Podman, Fail2Ban, and dependencies on Debian/Ubuntu
       ansible.builtin.apt:
         name:
           - podman
           - podman-compose
           - slirp4netns
           - fuse-overlayfs
+          - fail2ban
+          - logrotate
         state: present
         update_cache: true
         cache_valid_time: 3600
       when: ansible_facts["os_family"] == "Debian"
 
-    - name: Install Podman and dependencies on RHEL/Rocky
+    # --- RHEL / Rocky packages ---
+    - name: Ensure EPEL release is installed on RHEL/Rocky for Fail2Ban
+      ansible.builtin.dnf:
+        name: epel-release
+        state: present
+        update_cache: true
+      when: ansible_facts["os_family"] == "RedHat"
+
+    - name: Install Podman, Fail2Ban, and dependencies on RHEL/Rocky
       ansible.builtin.dnf:
         name:
           - podman
           - podman-compose
           - slirp4netns
           - fuse-overlayfs
+          - fail2ban
+          - logrotate
         state: present
-        update_cache: true
       when: ansible_facts["os_family"] == "RedHat"
 
     # --- PowerShell setup for Rocky / RHEL ---
@@ -45,18 +67,64 @@
         file: microsoft-prod
       when: ansible_facts["os_family"] == "RedHat"
 
-    - name: Update system packages and refresh DNF cache
-      ansible.builtin.dnf:
-        name: "*"
-        state: latest
-        update_cache: true
-      when: ansible_facts["os_family"] == "RedHat"
-
     - name: Install PowerShell on RHEL/Rocky
       ansible.builtin.dnf:
         name: powershell
         state: present
+        update_cache: true
       when: ansible_facts["os_family"] == "RedHat"
+
+    # --- Host log directory & Fail2Ban / logrotate templates ---
+    - name: Ensure FreeSWITCH host log directory exists
+      ansible.builtin.file:
+        path: "{{ freeswitch_sip_log_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure Fail2Ban filter and jail directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/fail2ban/filter.d
+        - /etc/fail2ban/jail.d
+
+    - name: Deploy FreeSWITCH SIP Fail2Ban filter
+      ansible.builtin.template:
+        src: ../templates/freeswitch-sip.conf.j2
+        dest: /etc/fail2ban/filter.d/freeswitch-sip.conf
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload fail2ban
+
+    - name: Deploy FreeSWITCH SIP Fail2Ban jail
+      ansible.builtin.template:
+        src: ../templates/freeswitch-sip.local.j2
+        dest: /etc/fail2ban/jail.d/freeswitch-sip.local
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload fail2ban
+
+    - name: Deploy logrotate configuration for SIP and Fail2Ban logs
+      ansible.builtin.template:
+        src: ../templates/kntu-pbx-security.logrotate.j2
+        dest: /etc/logrotate.d/kntu-pbx-security
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Enable and start Fail2Ban service
+      ansible.builtin.systemd:
+        name: fail2ban
+        state: started
+        enabled: true
 
     # --- Verification ---
     - name: Verify Podman installation
@@ -74,9 +142,27 @@
       register: pwsh_version
       changed_when: false
 
-    - name: Display installed versions
+    - name: Verify Fail2Ban SIP jail status
+      ansible.builtin.command: fail2ban-client status freeswitch-sip
+      register: f2b_jail_status
+      changed_when: false
+
+    - name: Dry-run logrotate configuration
+      ansible.builtin.command: logrotate -d /etc/logrotate.d/kntu-pbx-security
+      register: logrotate_check
+      changed_when: false
+
+    - name: Display installed versions and security checks
       ansible.builtin.debug:
         msg:
           - "Podman: {{ podman_version.stdout }}"
           - "Podman Compose: {{ compose_version.stdout }}"
           - "PowerShell: {{ pwsh_version.stdout }}"
+          - "Fail2Ban freeswitch-sip active"
+          - "logrotate dry-run passed"
+
+  handlers:
+    - name: Reload fail2ban
+      ansible.builtin.systemd:
+        name: fail2ban
+        state: reloaded
