@@ -8,3 +8,7 @@ services:
     command: ["freeswitch", "-nonat"]
     volumes:
       - ./freeswitch:/etc/freeswitch
+      - db_data:/var/lib/freeswitch/db
+
+volumes:
+  db_data:

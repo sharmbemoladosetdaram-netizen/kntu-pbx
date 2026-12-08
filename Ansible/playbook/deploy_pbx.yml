@@ -39,12 +39,23 @@
       run_once: true
       become: false
 
+    - name: Clear stale config files removed from local config before extraction
+      ansible.builtin.file:
+        path: "/opt/kntu-pbx-core/freeswitch"
+        state: absent
+
     - name: Send and extract FreeSWITCH configuration to remote server
       ansible.builtin.unarchive:
         src: "/tmp/freeswitch_config.tar.gz"
         dest: "/opt/kntu-pbx-core/"
         owner: root
         group: root
+
+    - name: Deploy FreeSWITCH internal SIP profile with inventory IP
+      ansible.builtin.template:
+        src: ../templates/internal.xml.j2
+        dest: /opt/kntu-pbx-core/freeswitch/sip_profiles/internal.xml
+        mode: "0664"
 
     - name: Copy podman-compose.yml to remote server
       ansible.builtin.copy:

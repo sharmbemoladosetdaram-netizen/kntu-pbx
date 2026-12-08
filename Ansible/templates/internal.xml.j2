@@ -296,8 +296,8 @@
          auto                  - Use guessed ip.
          auto-nat              - Use ip learned from NAT-PMP or UPNP
     -->
-    <param name="ext-rtp-ip" value="$${external_rtp_ip}"/>
-    <param name="ext-sip-ip" value="$${external_sip_ip}"/>
+    <param name="ext-rtp-ip" value="{{ fs_internal_ip | default(ansible_host) }}"/>
+    <param name="ext-sip-ip" value="{{ fs_internal_ip | default(ansible_host) }}"/>
 
     <!-- rtp inactivity timeout -->
     <param name="rtp-timeout-sec" value="300"/>
@@ -325,7 +325,7 @@
 
     <!-- for sip over secure websocket support -->
     <!-- You need wss.pem in $${certs_dir} for wss or one will be created for you -->
-    <param name="wss-binding" value=":7443"/>
+    <!-- <param name="wss-binding" value=":7443"/> -->
 
     <!--<param name="delete-subs-on-register" value="false"/>-->
 

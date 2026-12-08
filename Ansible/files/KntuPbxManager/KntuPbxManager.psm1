@@ -237,7 +237,7 @@ function Set-FsSequentialHunt {
 
     $writer.WriteStartElement("condition")
     $writer.WriteAttributeString("field", "`${user_exists(id `${destination_number} `${domain_name})}")
-    $writer.WriteAttributeString("expression", "^true`$")
+    $writer.WriteAttributeString("expression", '^true$')
 
     $actions = @(
         @{ app = "set";    data = "group_confirm_file=$ConfirmFile" }
@@ -315,4 +315,114 @@ function Get-FsSequentialHunt {
     }
 }
 
-Export-ModuleMember -Function Add-FsUser, Remove-FsUser, Get-FsUser, Set-FsSequentialHunt, Get-FsSequentialHunt
+function Set-FsConferenceRoom {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+$')]
+        [string]$RoomNumber,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d{3,10}$')]
+        [string]$Pin,
+
+        [ValidateSet("inactive", "active")]
+        [string]$InitialState = "inactive",
+
+        [string]$Container = $script:DefaultContainer
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    if (-not $PSCmdlet.ShouldProcess("${Container}:db(kaman_conf_pins/$RoomNumber)", "Configure conference room $RoomNumber")) {
+        return
+    }
+
+    $res = Invoke-FsContainerSh -Command "fs_cli -x 'db insert/kaman_conf_pins/$RoomNumber/$Pin'" -Container $Container
+    if ($res.ExitCode -ne 0 -or $res.Output -match '^-ERR') {
+        Write-Error "Failed to insert PIN for conference room ${RoomNumber}:`n$($res.Output)"
+        return
+    }
+
+    $stateRes = Invoke-FsContainerSh -Command "fs_cli -x 'db insert/kaman_conf_active/$RoomNumber/$InitialState'" -Container $Container
+    if ($stateRes.ExitCode -ne 0 -or $stateRes.Output -match '^-ERR') {
+        Write-Error "Failed to insert state for conference room ${RoomNumber}:`n$($stateRes.Output)"
+        return
+    }
+
+    $verifyRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_conf_pins/$RoomNumber'" -Container $Container
+    $storedPin = $verifyRes.Output.Trim()
+    if ($storedPin -ne $Pin) {
+        Write-Error "Verification failed for room ${RoomNumber}: stored pin is '$storedPin', expected '$Pin'. Is mod_db loaded in the container?"
+        return
+    }
+
+    Write-Host "Conference room $RoomNumber configured (state=$InitialState, verified)." -ForegroundColor Green
+}
+
+function Remove-FsConferenceRoom {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+$')]
+        [string]$RoomNumber,
+
+        [string]$Container = $script:DefaultContainer
+    )
+
+    if (-not $PSCmdlet.ShouldProcess("${Container}:db(kaman_conf_pins/$RoomNumber)", "Remove conference room $RoomNumber")) {
+        return
+    }
+
+    Invoke-FsContainerSh -Command "fs_cli -x 'db delete/kaman_conf_pins/$RoomNumber'" -Container $Container | Out-Null
+    Invoke-FsContainerSh -Command "fs_cli -x 'db delete/kaman_conf_active/$RoomNumber'" -Container $Container | Out-Null
+
+    $verifyRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_conf_pins/$RoomNumber'" -Container $Container
+    if ($verifyRes.Output.Trim() -ne '') {
+        Write-Error "Failed to remove conference room ${RoomNumber}: pin still present after delete.`n$($verifyRes.Output)"
+        return
+    }
+
+    Write-Host "Removed conference room $RoomNumber from the conference registry." -ForegroundColor Yellow
+}
+
+function Get-FsConferenceRoom {
+    [CmdletBinding()]
+    param(
+        [string]$RoomNumber,
+        [string]$Container = $script:DefaultContainer
+    )
+
+    $dumpRes = Invoke-FsContainerSh -Command "fs_cli -x 'db dump/kaman_conf_pins'" -Container $Container
+    if ($dumpRes.ExitCode -ne 0 -or $dumpRes.Output -match '^-ERR') {
+        Write-Warning "Could not read conference db from ${Container}: $($dumpRes.Output)"
+        return
+    }
+
+    $confListRes = Invoke-FsContainerSh -Command "fs_cli -x 'conference list'" -Container $Container
+    $confRaw     = $confListRes.Output
+
+    foreach ($line in ($dumpRes.Output -split "`r?`n")) {
+        if ($line -notmatch '^(?:.*/)?(\d+)=(.+)$') { continue }
+        $num = $Matches[1]
+        $pin = $Matches[2].Trim()
+        if ($RoomNumber -and $num -ne $RoomNumber) { continue }
+
+        $stateRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_conf_active/$num'" -Container $Container
+        $state    = ($stateRes.Output).Trim()
+        if ([string]::IsNullOrWhiteSpace($state) -or $state -like "-ERR*") {
+            $state = "inactive"
+        }
+
+        $isLive = if ($confRaw -match [regex]::Escape($num)) { "Yes" } else { "No" }
+
+        [PSCustomObject]@{
+            RoomNumber = $num
+            Pin        = $pin
+            State      = $state
+            LiveRoom   = $isLive
+        }
+    }
+}
+
+Export-ModuleMember -Function Add-FsUser, Remove-FsUser, Get-FsUser, Set-FsSequentialHunt, Get-FsSequentialHunt, Set-FsConferenceRoom, Remove-FsConferenceRoom, Get-FsConferenceRoom
