@@ -46,7 +46,6 @@
 
       <condition field="${default_password}" expression="^1234$" break="never">
         <action application="log" data="CRIT WARNING: Change default_password in vars.xml!"/>
-        <action application="sleep" data="5000"/>
       </condition>
 
       <condition>

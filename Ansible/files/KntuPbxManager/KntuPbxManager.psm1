@@ -393,24 +393,32 @@ function Get-FsConferenceRoom {
         [string]$Container = $script:DefaultContainer
     )
 
-    $dumpRes = Invoke-FsContainerSh -Command "fs_cli -x 'db dump/kaman_conf_pins'" -Container $Container
-    if ($dumpRes.ExitCode -ne 0 -or $dumpRes.Output -match '^-ERR') {
-        Write-Warning "Could not read conference db from ${Container}: $($dumpRes.Output)"
+    $listRes = Invoke-FsContainerSh -Command "fs_cli -x 'db list/kaman_conf_pins'" -Container $Container
+    if ($listRes.ExitCode -ne 0 -or $listRes.Output -match '^-ERR|^!err!') {
+        Write-Warning "Could not read conference db from ${Container}: $($listRes.Output)"
         return
     }
 
     $confListRes = Invoke-FsContainerSh -Command "fs_cli -x 'conference list'" -Container $Container
     $confRaw     = $confListRes.Output
 
-    foreach ($line in ($dumpRes.Output -split "`r?`n")) {
-        if ($line -notmatch '^(?:.*/)?(\d+)=(.+)$') { continue }
-        $num = $Matches[1]
-        $pin = $Matches[2].Trim()
+    $rooms = ($listRes.Output -split '[\r\n,]') |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -match '^\d+$' } |
+        Select-Object -Unique
+
+    foreach ($num in $rooms) {
         if ($RoomNumber -and $num -ne $RoomNumber) { continue }
+
+        $pinRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_conf_pins/$num'" -Container $Container
+        $pin    = ($pinRes.Output).Trim()
+        if ([string]::IsNullOrWhiteSpace($pin) -or $pin -like "-ERR*" -or $pin -like "!err!*") {
+            continue
+        }
 
         $stateRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_conf_active/$num'" -Container $Container
         $state    = ($stateRes.Output).Trim()
-        if ([string]::IsNullOrWhiteSpace($state) -or $state -like "-ERR*") {
+        if ([string]::IsNullOrWhiteSpace($state) -or $state -like "-ERR*" -or $state -like "!err!*") {
             $state = "inactive"
         }
 
