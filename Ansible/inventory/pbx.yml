@@ -4,6 +4,7 @@ all:
       hosts:
         server1:
           ansible_host: {{ ansible_host }} # sample 217.60.5.27
+          fs_internal_ip : {{ ansible_internal_ip }} # sample root
           ansible_user: {{ ansible_user }} # sample root
           ansible_password: {{ ansible_password }}
           ansible_become_pass: {{ ansible_become_pass }}
