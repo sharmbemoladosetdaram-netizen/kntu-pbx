@@ -1,0 +1,21 @@
+<extension name="voicemail_disabled">
+  <condition field="destination_number" expression="^VM_GATE_(\d+)_off$">
+    <action application="hangup" data="NORMAL_CLEARING"/>
+  </condition>
+</extension>
+
+<extension name="voicemail_leave">
+  <condition field="destination_number" expression="^VM_GATE_(\d+)_.*$">
+    <action application="answer"/>
+    <action application="voicemail" data="default ${domain_name} $1"/>
+    <action application="hangup" data="NORMAL_CLEARING"/>
+  </condition>
+</extension>
+
+<extension name="voicemail_check_own">
+  <condition field="destination_number" expression="^\*97$">
+    <action application="answer"/>
+    <action application="voicemail" data="check default ${domain_name} ${caller_id_number}"/>
+    <action application="hangup" data="NORMAL_CLEARING"/>
+  </condition>
+</extension>

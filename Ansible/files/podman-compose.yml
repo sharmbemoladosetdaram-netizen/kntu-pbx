@@ -7,8 +7,10 @@ services:
     restart: unless-stopped
     command: ["freeswitch", "-nonat"]
     volumes:
-      - ./freeswitch:/etc/freeswitch
+      - ./freeswitch:/etc/freeswitch:Z
       - db_data:/var/lib/freeswitch/db
+      - vm_data:/var/lib/freeswitch/storage
 
 volumes:
   db_data:
+  vm_data:

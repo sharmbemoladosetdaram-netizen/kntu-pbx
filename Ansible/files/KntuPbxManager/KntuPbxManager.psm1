@@ -215,8 +215,8 @@ function Set-FsSequentialHunt {
         [ValidateRange(1, 300)]
         [int]$LegTimeout = 15,
         [string]$ConfirmFile = "tone_stream://%(200,0,800)",
-        [string[]]$ContinueOnFail = @("TIMEOUT", "NO_ANSWER", "USER_NOT_REGISTERED"),
-        [string[]]$FailOnSingleReject = @("USER_BUSY", "CALL_REJECTED"),
+        [string]$ContinueOnFail = "true",
+        [string]$VoicemailRealm = "kaman_vm_enabled",
         [string]$LuaScriptPath = "`$`${conf_dir}/scripts/seq_contacts.lua",
         [string]$OutputPath = $script:DefaultSequentialPath,
         [string]$Container = $script:DefaultContainer,
@@ -241,11 +241,12 @@ function Set-FsSequentialHunt {
 
     $actions = @(
         @{ app = "set";    data = "group_confirm_file=$ConfirmFile" }
-        @{ app = "set";    data = "continue_on_fail=$($ContinueOnFail -join ',')" }
-        @{ app = "set";    data = "fail_on_single_reject=$($FailOnSingleReject -join ',')" }
+        @{ app = "set";    data = "continue_on_fail=$ContinueOnFail" }
         @{ app = "set";    data = "hangup_after_bridge=true" }
         @{ app = "set";    data = "seq_contacts=`${lua($LuaScriptPath `${destination_number} `${domain_name})}" }
         @{ app = "bridge"; data = "{leg_timeout=$LegTimeout}`${seq_contacts}" }
+        @{ app = "set";    data = "vm_state=`${cond('`${db(select/$VoicemailRealm/`${destination_number})}' == 'off' ? off : on)}" }
+        @{ app = "transfer"; data = "VM_GATE_`${destination_number}_`${vm_state} XML default" }
     )
 
     foreach ($action in $actions) {
@@ -305,13 +306,18 @@ function Get-FsSequentialHunt {
     $bridgeData = ($actions | Where-Object { $_.application -eq "bridge" }).data
     $timeout = if ($bridgeData -match 'leg_timeout=(\d+)') { [int]$Matches[1] } else { $null }
 
+    $vmState = $actions | Where-Object { $_.application -eq "set" -and $_.data -like "vm_state=*" }
+    $vmRealm = if ($vmState.data -match 'db\(select/([^/]+)/') { $Matches[1] } else { $null }
+    $hasVmRouting = $actions | Where-Object { $_.application -eq "transfer" -and $_.data -like "VM_GATE_*" }
+
     [PSCustomObject]@{
-        Name               = $xml.extension.name
-        LegTimeout         = $timeout
-        ConfirmFile        = & $getVal "group_confirm_file"
-        ContinueOnFail     = & $getVal "continue_on_fail"
-        FailOnSingleReject = & $getVal "fail_on_single_reject"
-        Path               = "${Container}:$Path"
+        Name             = $xml.extension.name
+        LegTimeout       = $timeout
+        ConfirmFile      = & $getVal "group_confirm_file"
+        ContinueOnFail   = & $getVal "continue_on_fail"
+        VoicemailRealm   = $vmRealm
+        VoicemailRouting = if ($hasVmRouting) { "Yes" } else { "No" }
+        Path             = "${Container}:$Path"
     }
 }
 
@@ -433,4 +439,312 @@ function Get-FsConferenceRoom {
     }
 }
 
-Export-ModuleMember -Function Add-FsUser, Remove-FsUser, Get-FsUser, Set-FsSequentialHunt, Get-FsSequentialHunt, Set-FsConferenceRoom, Remove-FsConferenceRoom, Get-FsConferenceRoom
+function Enable-FsVoicemail {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+$')]
+        [string]$UserId,
+
+        [string]$Container = $script:DefaultContainer
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    if (-not $PSCmdlet.ShouldProcess("${Container}:db(kaman_vm_enabled/$UserId)", "Enable voicemail for extension $UserId")) {
+        return
+    }
+
+    $res = Invoke-FsContainerSh -Command "fs_cli -x 'db insert/kaman_vm_enabled/$UserId/on'" -Container $Container
+    if ($res.ExitCode -ne 0 -or $res.Output -match '^-ERR') {
+        Write-Error "Failed to enable voicemail for extension ${UserId}:`n$($res.Output)"
+        return
+    }
+
+    $verifyRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_vm_enabled/$UserId'" -Container $Container
+    if ($verifyRes.Output.Trim() -ne 'on') {
+        Write-Error "Verification failed for extension ${UserId}: stored state is '$($verifyRes.Output.Trim())', expected 'on'. Is mod_db loaded in the container?"
+        return
+    }
+
+    Write-Host "Voicemail enabled for extension $UserId (verified)." -ForegroundColor Green
+}
+
+function Disable-FsVoicemail {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+$')]
+        [string]$UserId,
+
+        [string]$Container = $script:DefaultContainer
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    if (-not $PSCmdlet.ShouldProcess("${Container}:db(kaman_vm_enabled/$UserId)", "Disable voicemail for extension $UserId")) {
+        return
+    }
+
+    $res = Invoke-FsContainerSh -Command "fs_cli -x 'db insert/kaman_vm_enabled/$UserId/off'" -Container $Container
+    if ($res.ExitCode -ne 0 -or $res.Output -match '^-ERR') {
+        Write-Error "Failed to disable voicemail for extension ${UserId}:`n$($res.Output)"
+        return
+    }
+
+    $verifyRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_vm_enabled/$UserId'" -Container $Container
+    if ($verifyRes.Output.Trim() -ne 'off') {
+        Write-Error "Verification failed for extension ${UserId}: stored state is '$($verifyRes.Output.Trim())', expected 'off'. Is mod_db loaded in the container?"
+        return
+    }
+
+    Write-Host "Voicemail disabled for extension $UserId (verified)." -ForegroundColor Yellow
+}
+
+function Resolve-FsVoicemailDomain {
+    [CmdletBinding()]
+    param(
+        [string]$Domain,
+        [string]$Container = $script:DefaultContainer
+    )
+
+    if ($Domain) { return $Domain }
+
+    # \$\$ survives sh so fs_cli receives the FS global, not an empty shell var
+    $domRes = Invoke-FsContainerSh -Command 'fs_cli -x "eval \$\${domain_name}"' -Container $Container
+    $candidate = $domRes.Output.Trim()
+    if ($candidate -and $candidate -notmatch '^-ERR') { return $candidate }
+
+    return $null
+}
+
+function Get-FsVoicemail {
+    [CmdletBinding()]
+    param(
+        [string]$UserId,
+        [string]$Domain,
+        [string]$Container = $script:DefaultContainer
+    )
+
+    $users = Get-FsUser -UserId $UserId -Container $Container
+    if (-not $users) {
+        Write-Warning "No directory users matched '${UserId}'."
+        return
+    }
+
+    $Domain = Resolve-FsVoicemailDomain -Domain $Domain -Container $Container
+    if (-not $Domain) {
+        Write-Error "Could not resolve the FreeSWITCH domain. Pass -Domain explicitly."
+        return
+    }
+
+    foreach ($u in $users) {
+        $stateRes = Invoke-FsContainerSh -Command "fs_cli -x 'db select/kaman_vm_enabled/$($u.UserId)'" -Container $Container
+        $state = $stateRes.Output.Trim()
+        # default is enabled: only an explicit 'off' disables a box
+        $enabled = if ($state -eq 'off') { $false } else { $true }
+
+        $newRes = Invoke-FsContainerSh -Command "fs_cli -x 'vm_boxcount default/$($u.UserId)@$Domain|new'" -Container $Container
+        $savedRes = Invoke-FsContainerSh -Command "fs_cli -x 'vm_boxcount default/$($u.UserId)@$Domain|saved'" -Container $Container
+        $newCount = $newRes.Output.Trim()
+        $savedCount = $savedRes.Output.Trim()
+        $newCount = if ($newCount -match '^\d+$') { [int]$newCount } else { $null }
+        $savedCount = if ($savedCount -match '^\d+$') { [int]$savedCount } else { $null }
+
+        [PSCustomObject]@{
+            UserId          = $u.UserId
+            DisplayName     = $u.DisplayName
+            VoicemailEnabled = $enabled
+            NewMessages     = $newCount
+            SavedMessages   = $savedCount
+            Mailbox         = "$($u.UserId)@$Domain"
+            Container       = $Container
+        }
+    }
+}
+
+function Set-FsVoicemailPassword {
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+$')]
+        [string]$UserId,
+
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d{3,10}$')]
+        [string]$Pin,
+
+        [string]$DirectoryPath = $script:DefaultDirectoryPath,
+        [string]$Container = $script:DefaultContainer,
+        [switch]$NoReload
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    $filePath = "$($DirectoryPath.TrimEnd('/'))/$UserId.xml"
+    $existsCheck = Invoke-FsContainerSh -Command "test -f '$filePath'" -Container $Container
+    if ($existsCheck.ExitCode -ne 0) {
+        Write-Error "User file ${Container}:$filePath not found. Create the user first with Add-FsUser."
+        return
+    }
+
+    if (-not $PSCmdlet.ShouldProcess("${Container}:$filePath", "Set voicemail password for extension $UserId")) {
+        return
+    }
+
+    # sed -i cannot create temp files on the SELinux-labeled bind-mount; read-modify-write via stdin instead
+    $readRes = Invoke-FsContainerSh -Command "cat '$filePath'" -Container $Container
+    if ($readRes.ExitCode -ne 0) {
+        Write-Error "Failed to read ${filePath}: $($readRes.Output)"
+        return
+    }
+
+    $updatedXml = $readRes.Output -replace '<param name="vm-password" value="[^"]*"/>', "<param name=""vm-password"" value=""$Pin""/>"
+    if ($updatedXml -notmatch "<param name=""vm-password"" value=""$Pin""/>") {
+        Write-Error "Failed to update voicemail password for extension ${UserId}: vm-password param not found in file."
+        return
+    }
+
+    $writeRes = Invoke-FsContainerSh -Command "cat > '$filePath'" -StdinContent $updatedXml -Container $Container
+    if ($writeRes.ExitCode -ne 0) {
+        Write-Error "Failed to write ${filePath}: $($writeRes.Output)"
+        return
+    }
+
+    $verifyRes = Invoke-FsContainerSh -Command "grep -c '<param name=`"vm-password`" value=`"$Pin`"/>' '$filePath'" -Container $Container
+    if ($verifyRes.Output.Trim() -ne '1') {
+        Write-Error "Verification failed for extension ${UserId}: vm-password param not found after update."
+        return
+    }
+
+    Write-Host "Voicemail password for extension $UserId set to $Pin (verified)." -ForegroundColor Green
+
+    if (-not $NoReload) {
+        Invoke-FsReloadXml -Container $Container
+    }
+}
+
+function Get-FsVoicemailMessage {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+$')]
+        [string]$UserId,
+
+        [switch]$OnlyNew,
+        [string]$Domain,
+        [string]$Container = $script:DefaultContainer
+    )
+
+    $Domain = Resolve-FsVoicemailDomain -Domain $Domain -Container $Container
+    if (-not $Domain) {
+        Write-Error "Could not resolve the FreeSWITCH domain. Pass -Domain explicitly."
+        return
+    }
+
+    $res = Invoke-FsContainerSh -Command "fs_cli -x 'vm_list $UserId@$Domain/default xml'" -Container $Container
+    if ($res.ExitCode -ne 0 -or $res.Output -match '^-ERR|!err!') {
+        Write-Warning "No messages (or vm_list failed) for ${UserId}@$Domain : $($res.Output)"
+        return
+    }
+
+    try {
+        [xml]$vm = $res.Output
+    } catch {
+        Write-Error "Failed to parse vm_list XML for ${UserId}: $_"
+        return
+    }
+
+    $messages = @($vm.voicemail.message)
+    if ($messages.Count -eq 0) {
+        Write-Host "Mailbox $UserId@$Domain is empty." -ForegroundColor Cyan
+        return
+    }
+
+    foreach ($m in $messages) {
+        $isRead = ($m.read_epoch -ne '0')
+        if ($OnlyNew -and $isRead) { continue }
+
+        [PSCustomObject]@{
+            UserId      = $m.username
+            Folder      = $m.folder
+            IsRead      = $isRead
+            FromNumber  = $m.'cid-number'
+            FromName    = $m.'cid-name'
+            LengthSec   = $m.'message-len'
+            CreatedAt   = if ($m.created_epoch) {
+                [DateTimeOffset]::FromUnixTimeSeconds([long]$m.created_epoch).LocalDateTime
+            } else { $null }
+            Uuid        = $m.uuid
+            Path        = $m.path
+        }
+    }
+}
+
+function Remove-FsVoicemailMessage {
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
+    param(
+        [Parameter(Mandatory)]
+        [ValidatePattern('^\d+$')]
+        [string]$UserId,
+
+        [ValidatePattern('^[0-9a-fA-F-]{36}$')]
+        [string]$MessageId,
+
+        [switch]$All,
+        [string]$Domain,
+        [string]$Container = $script:DefaultContainer
+    )
+
+    $ErrorActionPreference = "Stop"
+
+    if (-not ($MessageId -xor $All)) {
+        Write-Error "Specify either -MessageId <uuid> or -All."
+        return
+    }
+
+    $Domain = Resolve-FsVoicemailDomain -Domain $Domain -Container $Container
+    if (-not $Domain) {
+        Write-Error "Could not resolve the FreeSWITCH domain. Pass -Domain explicitly."
+        return
+    }
+
+    $targets = @()
+    if ($All) {
+        $listParams = @{
+            UserId    = $UserId
+            Domain    = $Domain
+            Container = $Container
+        }
+        $targets = @(Get-FsVoicemailMessage @listParams | ForEach-Object { $_.Uuid })
+        if ($targets.Count -eq 0) {
+            Write-Host "Nothing to remove: mailbox $UserId@$Domain is empty." -ForegroundColor Cyan
+            return
+        }
+    } else {
+        $targets = @($MessageId)
+    }
+
+    foreach ($uuid in $targets) {
+        if (-not $PSCmdlet.ShouldProcess("${Container}:mailbox($UserId@$Domain)", "Remove voicemail message $uuid")) {
+            return
+        }
+
+        $res = Invoke-FsContainerSh -Command "fs_cli -x 'vm_delete $UserId@$Domain/default $uuid'" -Container $Container
+        if ($res.ExitCode -ne 0 -or $res.Output -match '^-ERR') {
+            Write-Error "Failed to remove message ${uuid}:`n$($res.Output)"
+            return
+        }
+
+        # read back: the uuid must no longer appear in the mailbox listing
+        $verify = Invoke-FsContainerSh -Command "fs_cli -x 'vm_list $UserId@$Domain/default xml'" -Container $Container
+        if ($verify.Output -match $uuid) {
+            Write-Error "Verification failed: message ${uuid} still listed after delete."
+            return
+        }
+
+        Write-Host "Removed voicemail message $uuid from mailbox $UserId@$Domain (verified)." -ForegroundColor Yellow
+    }
+}
+
+Export-ModuleMember -Function Add-FsUser, Remove-FsUser, Get-FsUser, Set-FsSequentialHunt, Get-FsSequentialHunt, Set-FsConferenceRoom, Remove-FsConferenceRoom, Get-FsConferenceRoom, Enable-FsVoicemail, Disable-FsVoicemail, Get-FsVoicemail, Set-FsVoicemailPassword, Get-FsVoicemailMessage, Remove-FsVoicemailMessage
