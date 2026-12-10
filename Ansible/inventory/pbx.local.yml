@@ -1,0 +1,13 @@
+all:
+  children:
+    pbx_servers:
+      hosts:
+        server1:
+          ansible_host: 192.168.21.52
+          fs_internal_ip: 192.168.21.52
+          ansible_user: root
+          ansible_ssh_private_key_file: ~/.ssh/kntu_pbx
+      vars:
+        project_dir: "/opt/kntu-pbx"
+        freeswitch_version: "1.10.11"
+        pwsh_version: "7.4.2"

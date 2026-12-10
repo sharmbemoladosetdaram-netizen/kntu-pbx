@@ -49,6 +49,9 @@
   -->
 
 
+  <!-- kntu: sound packs are shipped inside the config dir (bind-mounted to /etc/freeswitch);
+       the container image ships no sound files under /usr/share/freeswitch/sounds -->
+  <X-PRE-PROCESS cmd="set" data="sounds_dir=/etc/freeswitch/sounds"/>
   <X-PRE-PROCESS cmd="set" data="sound_prefix=$${sounds_dir}/en/us/callie"/>
   <!--<Z-PRE-PROCESS cmd="set" data="sound_prefix=$${sounds_dir}/en/us/allison"/> -->
 
