@@ -1,0 +1,7 @@
+[Unit]
+Description=KNTU PBX backup of FreeSWITCH configuration and CDRs
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/default/kntu-pbx-backup
+ExecStart=/usr/local/sbin/kntu-pbx-backup.sh

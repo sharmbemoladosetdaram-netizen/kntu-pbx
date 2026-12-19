@@ -8,6 +8,8 @@ services:
     command: ["freeswitch", "-nonat"]
     volumes:
       - ./freeswitch:/etc/freeswitch:Z
+      # FreeSWITCH log + CDRs on the host: read by Fail2Ban, Grafana Alloy and the backup job
+      - /var/log/freeswitch:/var/log/freeswitch:z
       - db_data:/var/lib/freeswitch/db
       - vm_data:/var/lib/freeswitch/storage
 

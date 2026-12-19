@@ -1,0 +1,79 @@
+version: '3.8'
+# KNTU PBX observability stack (KPBX-46 / KPBX-47)
+# FreeSWITCH log + CDRs -> Grafana Alloy -> Loki
+# host + PBX metrics (node-exporter textfile collector) -> Prometheus
+# Loki + Prometheus -> Grafana
+# Host networking like the PBX core; only Grafana (:3000) listens on all interfaces.
+services:
+  loki:
+    image: docker.io/grafana/loki:3.3.2
+    container_name: kntu_mon_loki
+    network_mode: "host"
+    restart: unless-stopped
+    command: ["-config.file=/etc/loki/loki-config.yml"]
+    volumes:
+      - ./loki/loki-config.yml:/etc/loki/loki-config.yml:ro,Z
+      - loki_data:/loki
+
+  prometheus:
+    image: docker.io/prom/prometheus:v3.1.0
+    container_name: kntu_mon_prometheus
+    network_mode: "host"
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--web.listen-address=127.0.0.1:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro,Z
+      - prometheus_data:/prometheus
+
+  node-exporter:
+    image: docker.io/prom/node-exporter:v1.8.2
+    container_name: kntu_mon_node_exporter
+    network_mode: "host"
+    pid: "host"
+    restart: unless-stopped
+    security_opt:
+      - label=disable
+    command:
+      - "--path.rootfs=/host"
+      - "--web.listen-address=127.0.0.1:9100"
+      - "--collector.textfile.directory=/host/var/lib/kntu-pbx/metrics"
+    volumes:
+      - /:/host:ro,rslave
+
+  alloy:
+    image: docker.io/grafana/alloy:v1.5.1
+    container_name: kntu_mon_alloy
+    network_mode: "host"
+    restart: unless-stopped
+    security_opt:
+      - label=disable
+    command:
+      - "run"
+      - "--server.http.listen-addr=127.0.0.1:12345"
+      - "--storage.path=/var/lib/alloy/data"
+      - "/etc/alloy/config.alloy"
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/log/freeswitch:/var/log/freeswitch:ro
+      - alloy_data:/var/lib/alloy/data
+
+  grafana:
+    image: docker.io/grafana/grafana:11.4.0
+    container_name: kntu_mon_grafana
+    network_mode: "host"
+    restart: unless-stopped
+    env_file:
+      - ./grafana.env
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro,Z
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro,Z
+      - grafana_data:/var/lib/grafana
+
+volumes:
+  loki_data:
+  prometheus_data:
+  alloy_data:
+  grafana_data:

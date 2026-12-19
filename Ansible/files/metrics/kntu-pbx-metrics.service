@@ -1,0 +1,6 @@
+[Unit]
+Description=Collect KNTU PBX metrics for the node-exporter textfile collector
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/bin/kntu-pbx-metrics.py
