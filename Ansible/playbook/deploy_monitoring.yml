@@ -1,0 +1,170 @@
+---
+# KNTU PBX observability stack (KPBX-46 log & metric pipeline, KPBX-47 Grafana dashboard)
+# Run after deploy_pbx.yml:  ansible-playbook -i inventory/pbx.yml playbook/deploy_monitoring.yml
+- name: Deploy KNTU PBX monitoring (Alloy, Loki, Prometheus, node-exporter, Grafana)
+  hosts: pbx_servers
+  become: true
+
+  vars:
+    monitoring_dir: /opt/kntu-pbx-monitoring
+    metrics_dir: /var/lib/kntu-pbx/metrics
+    grafana_port: 3000
+    grafana_admin_user: admin
+    # Set grafana_admin_password in inventory / vault. If unset, a random one is generated
+    # once and kept on the control machine in Ansible/credentials/ (git-ignored).
+    grafana_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../credentials/grafana_admin_password length=20 chars=ascii_letters,digits') }}"
+
+  tasks:
+    - name: Ensure required packages are installed (RHEL/Rocky/CentOS)
+      ansible.builtin.dnf:
+        name:
+          - podman
+          - podman-compose
+          - python3
+        state: present
+      when: ansible_facts["os_family"] == "RedHat"
+
+    - name: Ensure required packages are installed (Debian/Ubuntu)
+      ansible.builtin.apt:
+        name:
+          - podman
+          - podman-compose
+          - python3
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: ansible_facts["os_family"] == "Debian"
+
+    - name: Ensure monitoring and metrics directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ monitoring_dir }}"
+        - "{{ metrics_dir }}"
+        - /var/log/freeswitch
+
+    # --- PBX metrics collector (textfile collector for node-exporter) ---
+    - name: Deploy KNTU PBX metrics collector
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/metrics/kntu-pbx-metrics.py"
+        dest: /usr/local/bin/kntu-pbx-metrics.py
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Deploy KNTU PBX metrics systemd units
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/metrics/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - kntu-pbx-metrics.service
+        - kntu-pbx-metrics.timer
+      register: metrics_units
+
+    - name: Enable and start KNTU PBX metrics timer
+      ansible.builtin.systemd:
+        name: kntu-pbx-metrics.timer
+        state: started
+        enabled: true
+        daemon_reload: "{{ metrics_units.changed }}"
+
+    # --- Monitoring containers ---
+    - name: Check if previous monitoring compose file exists
+      ansible.builtin.stat:
+        path: "{{ monitoring_dir }}/podman-compose.yml"
+      register: old_monitoring
+
+    - name: Tear down existing monitoring stack
+      ansible.builtin.command:
+        cmd: podman-compose down
+        chdir: "{{ monitoring_dir }}"
+      when: old_monitoring.stat.exists
+      changed_when: true
+
+    - name: Copy monitoring stack configuration
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/monitoring/"
+        dest: "{{ monitoring_dir }}/"
+        owner: root
+        group: root
+        directory_mode: "0755"
+        mode: "0644"
+
+    - name: Deploy Grafana environment (admin credentials)
+      ansible.builtin.template:
+        src: ../templates/grafana.env.j2
+        dest: "{{ monitoring_dir }}/grafana.env"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Start monitoring stack
+      ansible.builtin.command:
+        cmd: podman-compose up -d
+        chdir: "{{ monitoring_dir }}"
+      changed_when: true
+
+    # --- Verification (acceptance criteria of KPBX-46 / KPBX-47) ---
+    - name: Wait for Loki to become ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3100/ready
+        status_code: 200
+      register: loki_ready
+      retries: 30
+      delay: 5
+      until: loki_ready.status == 200
+
+    - name: Wait for Prometheus to become ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/-/ready
+        status_code: 200
+      register: prom_ready
+      retries: 30
+      delay: 5
+      until: prom_ready.status == 200
+
+    - name: Check KNTU PBX metrics are queryable in Prometheus
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:9090/api/v1/query?query=kntu_pbx_up"
+        return_content: true
+      register: prom_query
+      retries: 12
+      delay: 10
+      until: prom_query.json.data.result | length > 0
+
+    - name: Wait for Grafana to become ready
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ grafana_port }}/api/health"
+        status_code: 200
+      register: grafana_ready
+      retries: 30
+      delay: 5
+      until: grafana_ready.status == 200
+
+    - name: Check Grafana has both data sources (Loki and Prometheus)
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ grafana_port }}/api/datasources"
+        url_username: "{{ grafana_admin_user }}"
+        url_password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        return_content: true
+      register: grafana_ds
+      no_log: true
+      failed_when: >-
+        grafana_ds.status != 200 or
+        (grafana_ds.json | map(attribute='type') | list | intersect(['loki', 'prometheus']) | length) != 2
+
+    - name: Show monitoring endpoints
+      ansible.builtin.debug:
+        msg:
+          - "Grafana: http://{{ ansible_host }}:{{ grafana_port }}  (dashboard: KNTU PBX / KNTU PBX · Overview)"
+          - "Grafana admin password (if generated): Ansible/credentials/grafana_admin_password on the control machine"
+          - "Loki 127.0.0.1:3100 and Prometheus 127.0.0.1:9090 listen on localhost only"

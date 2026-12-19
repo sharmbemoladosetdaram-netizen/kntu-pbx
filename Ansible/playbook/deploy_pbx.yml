@@ -57,6 +57,14 @@
         dest: /opt/kntu-pbx-core/freeswitch/sip_profiles/internal.xml
         mode: "0664"
 
+    - name: Ensure FreeSWITCH log/CDR directory exists on the host (bind-mounted into the container)
+      ansible.builtin.file:
+        path: /var/log/freeswitch
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
     - name: Copy podman-compose.yml to remote server
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../files/podman-compose.yml"
@@ -117,3 +125,61 @@
         regexp: '^Import-Module\s+KntuPbxManager'
         line: 'Import-Module KntuPbxManager -ErrorAction SilentlyContinue'
         insertbefore: '^# --- 2\. Remove dangerous built-in commands ---'
+
+    ##### KPBX-50: daily backup of /etc/freeswitch config and CDRs, with restore test
+    - name: Deploy backup and restore scripts
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/backup/{{ item }}"
+        dest: "/usr/local/sbin/{{ item }}"
+        owner: root
+        group: root
+        mode: "0750"
+      loop:
+        - kntu-pbx-backup.sh
+        - kntu-pbx-restore.sh
+
+    - name: Deploy backup settings
+      ansible.builtin.copy:
+        dest: /etc/default/kntu-pbx-backup
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          KNTU_BACKUP_CONFIG_DIR=/opt/kntu-pbx-core/freeswitch
+          KNTU_BACKUP_CDR_DIR=/var/log/freeswitch/cdr-csv
+          KNTU_BACKUP_DIR={{ backup_dir | default('/var/backups/kntu-pbx') }}
+          KNTU_BACKUP_KEEP={{ backup_keep | default(14) }}
+
+    - name: Deploy backup systemd units
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/backup/{{ item }}"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - kntu-pbx-backup.service
+        - kntu-pbx-backup.timer
+      register: backup_units
+
+    - name: Enable daily backup timer
+      ansible.builtin.systemd:
+        name: kntu-pbx-backup.timer
+        state: started
+        enabled: true
+        daemon_reload: "{{ backup_units.changed }}"
+
+    - name: Run a backup now
+      ansible.builtin.systemd:
+        name: kntu-pbx-backup.service
+        state: started
+      changed_when: true
+
+    - name: Test restore of the latest backup (extract + check, no changes)
+      ansible.builtin.command: /usr/local/sbin/kntu-pbx-restore.sh --verify
+      register: restore_check
+      changed_when: false
+
+    - name: Display backup restore test
+      ansible.builtin.debug:
+        var: restore_check.stdout_lines
