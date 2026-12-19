@@ -1,0 +1,38 @@
+// Grafana Alloy: tail FreeSWITCH log + CSV CDRs and push them to Loki.
+
+local.file_match "freeswitch" {
+  path_targets = [
+    {"__path__" = "/var/log/freeswitch/freeswitch.log", "job" = "freeswitch", "host" = constants.hostname},
+    {"__path__" = "/var/log/freeswitch/cdr-csv/*.csv", "job" = "cdr", "host" = constants.hostname},
+  ]
+}
+
+loki.source.file "freeswitch" {
+  targets    = local.file_match.freeswitch.targets
+  forward_to = [loki.process.freeswitch.receiver]
+}
+
+// Extract the FreeSWITCH log level ("[WARNING]", "[ERR]", ...) as a label.
+loki.process "freeswitch" {
+  stage.match {
+    selector = `{job="freeswitch"}`
+
+    stage.regex {
+      expression = `\[(?P<level>DEBUG|INFO|NOTICE|WARNING|ERR|CRIT|ALERT|CONSOLE)\]`
+    }
+
+    stage.labels {
+      values = {
+        level = "",
+      }
+    }
+  }
+
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:3100/loki/api/v1/push"
+  }
+}

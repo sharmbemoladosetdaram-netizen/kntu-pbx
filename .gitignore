@@ -13,3 +13,20 @@ secrets.yml
 *.pyc
 __pycache__/
 .DS_Store
+# Generated credentials (e.g. Grafana admin password from deploy_monitoring.yml)
+Ansible/credentials/
+
+# Test artefacts
+.pytest_cache/
+tests/load/reports/
+*_errors.log
+*_messages.log
+*_screen.log
+
+# Development references (sprint planning / reporting, not project deliverables)
+backlog_*.tex
+backlog_*.pdf
+Sprint_Progress_Report_*
+Focus_Factor_Burndown_*
+Sprint*_Presentation/
+readme.txt
