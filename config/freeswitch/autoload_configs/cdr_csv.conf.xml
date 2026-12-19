@@ -1,8 +1,9 @@
 <configuration name="cdr_csv.conf" description="CDR CSV Format">
   <settings>
     <!-- 'cdr-csv' will always be appended to log-base -->
-    <!--<param name="log-base" value="/var/log"/>-->
-    <param name="default-template" value="example"/>
+    <!-- KNTU PBX: CDRs go to $${log_dir}/cdr-csv/ (bind-mounted to the host's /var/log/freeswitch) -->
+    <param name="log-base" value="$${log_dir}"/>
+    <param name="default-template" value="kntu"/>
     <!-- This is like the info app but after the call is hung up -->
     <!--<param name="debug" value="true"/>-->
     <param name="rotate-on-hup" value="true"/>
@@ -12,6 +13,9 @@
 	<!-- <param name="master-file-only" value="true"/> -->
   </settings>
   <templates>
+    <!-- KNTU PBX CDR: one row per call.
+         Columns: start_stamp,answer_stamp,end_stamp,caller_id_number,caller_id_name,destination_number,context,duration,billsec,hangup_cause,uuid -->
+    <template name="kntu">"${start_stamp}","${answer_stamp}","${end_stamp}","${caller_id_number}","${caller_id_name}","${destination_number}","${context}","${duration}","${billsec}","${hangup_cause}","${uuid}"</template>
     <template name="sql">INSERT INTO cdr VALUES ("${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}", "${accountcode}");</template>
     <template name="example">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}","${accountcode}","${read_codec}","${write_codec}"</template>
     <template name="snom">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}", "${accountcode}","${read_codec}","${write_codec}","${sip_user_agent}","${call_clientcode}","${sip_rtp_rxstat}","${sip_rtp_txstat}","${sofia_record_file}"</template>

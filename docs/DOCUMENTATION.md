@@ -20,6 +20,7 @@ This document covers how the KNTU PBX is built, deployed, configured and run. It
 12. [Known issues & recommended fixes](#12-known-issues--recommended-fixes)
 13. [Troubleshooting](#13-troubleshooting)
 14. [Reference](#14-reference)
+15. [Observability, automated tests & backup](#15-observability-automated-tests--backup)
 
 ---
 
@@ -117,14 +118,20 @@ kntu-pbx/
 ├── .gitignore                         # ignores *.retry, ansible.log, secrets.yml, *.key, *.pem, .env
 ├── README.md
 ├── docs/DOCUMENTATION.md              # this file
+├── docs/DEMO.md                       # live demo checklist
+├── tests/                             # SIPp scenarios, Pytest suite, load test (§15.3)
 ├── Ansible/
 │   ├── files/podman-compose.yml       # container definition
+│   ├── files/monitoring/              # Alloy, Loki, Prometheus, node-exporter, Grafana stack (§15)
+│   ├── files/metrics/                 # PBX metrics collector + systemd timer (§15.1)
+│   ├── files/backup/                  # backup / restore scripts + systemd timer (§15.4)
 │   ├── inventory/
 │   │   ├── infrastructure.yml         # host + user placeholders
 │   │   └── pbx.yml                    # host, user, passwords placeholders + (unused) vars
 │   └── playbook/
 │       ├── infrastructure.yml         # install Podman stack (Debian + RHEL)
-│       └── deploy_pbx.yml             # ship config & (re)start container (RHEL only)
+│       ├── deploy_pbx.yml             # ship config & (re)start container, backups (RHEL only)
+│       └── deploy_monitoring.yml      # monitoring stack (§15)
 └── config/freeswitch/                 # mounted as /etc/freeswitch
     ├── freeswitch.xml                 # root document
     ├── vars.xml                       # global pre-processor variables   (modified)
@@ -290,7 +297,10 @@ services:
     restart: unless-stopped
     command: ["freeswitch", "-nonat"]
     volumes:
-      - ./freeswitch:/etc/freeswitch
+      - ./freeswitch:/etc/freeswitch:Z
+      - /var/log/freeswitch:/var/log/freeswitch:z   # log + CDRs on the host
+      - db_data:/var/lib/freeswitch/db
+      - vm_data:/var/lib/freeswitch/storage
 ```
 
 | Key | Meaning |
@@ -300,7 +310,7 @@ services:
 | `network_mode: host` | No network isolation; FreeSWITCH binds directly to host interfaces |
 | `restart: unless-stopped` | Restart on crash. With Podman, surviving a **host reboot** also needs a systemd unit (see below). |
 | `command` | `freeswitch -nonat`: skip UPnP / NAT-PMP router probing. This is the hardening step recommended in `README_IMPORTANT.txt`. |
-| `volumes` | `/opt/kntu-pbx-core/freeswitch` → `/etc/freeswitch` |
+| `volumes` | `/opt/kntu-pbx-core/freeswitch` → `/etc/freeswitch`; host `/var/log/freeswitch` → log + CDRs (`:z` = shared SELinux label, also read by Alloy); named volumes for databases and voicemail |
 
 **Starting on boot.** Podman has no always-running daemon to honour `restart:` after a reboot. Generate a unit once:
 
@@ -631,21 +641,18 @@ SIP profile changes need `sofia profile <name> restart`. Changes to `modules.con
 
 ### 9.4 Logs & CDRs
 
-| What | Where |
-|------|-------|
+| What | Where (host) |
+|------|--------------|
 | Container stdout | `podman logs -f kntu_pbx_core` |
-| FreeSWITCH log file | inside the container, normally `/var/log/freeswitch/freeswitch.log` (`fs_cli -x 'eval $${log_dir}'` prints the directory) |
-| CDRs | `mod_cdr_csv` writes CSV under `$${log_dir}/cdr-csv/` |
-| Recordings | `$${recordings_dir}` (in-call `*2` on `Local_Extension` calls records the session) |
+| FreeSWITCH log file | `/var/log/freeswitch/freeswitch.log` (bind-mounted from the container's `$${log_dir}`) |
+| CDRs | `/var/log/freeswitch/cdr-csv/Master.csv` (+ one file per user), `kntu` template in `cdr_csv.conf.xml` |
+| Voicemail / FS databases | named volumes `vm_data`, `db_data` |
+| Recordings | `$${recordings_dir}` inside the container (not persisted) |
+| Backups | `/var/backups/kntu-pbx/` (§15.4) |
 
-None of these paths are volume-mounted, so **logs, CDRs, voicemail and recordings are lost when the container is re-created**. That happens on every run of `deploy_pbx.yml`, because it does `down` + `up`. Add volumes if you need them to persist:
+CDR columns: `start_stamp, answer_stamp, end_stamp, caller_id_number, caller_id_name, destination_number, context, duration, billsec, hangup_cause, uuid`. `duration` covers the whole call, `billsec` only the answered part; `hangup_cause` uses the Q.850 names (`NORMAL_CLEARING`, `USER_BUSY`, `NO_ANSWER`, `CALL_REJECTED`, …).
 
-```yaml
-    volumes:
-      - ./freeswitch:/etc/freeswitch:Z
-      - ./data/log:/var/log/freeswitch:Z
-      - ./data/lib:/var/lib/freeswitch:Z     # voicemail db, recordings, storage
-```
+Because the log directory is on the host, logs and CDRs survive `deploy_pbx.yml` (which re-creates the container), and Fail2Ban, Grafana Alloy and the backup job can read them.
 
 ### 9.5 Health check
 
@@ -733,25 +740,9 @@ Checklist, most important first:
 
 ## 12. Known issues & recommended fixes
 
-### 12.1 Conference extensions are shadowed by stock ones
+### 12.1 Conference extensions are shadowed by stock ones — fixed
 
-**Symptom.** Dialing `3005` lands in conference `3005-<server-ip>` (stock), not `3005` (custom). Dialing `3100` opens a plain **wideband** conference and dials **nobody** out.
-
-**Cause.** In `dialplan/default.xml`, `default/*.xml` is included around line 768. The stock extensions `nb_conferences` (`^(30\d{2})$`, line ~328) and `wb_conferences` (`^(31\d{2})$`, line ~335) sit above it. They have no `continue="true"`, so the hunt stops there and `02_conference.xml` is never reached. (`2222` is not affected; nothing above the include matches it.)
-
-**Fix: pick one.**
-
-- **A. Remove the stock extensions (recommended).** Delete the `nb_conferences` and `wb_conferences` blocks from `dialplan/default.xml`. Do the same for any other stock range you want to take over.
-- **B. Use free numbers.** For example, rooms on `^(39\d{2})$` and the emergency meeting on `3400`.
-- **C. Move the include.** Move `<X-PRE-PROCESS cmd="include" data="default/*.xml"/>` to just after the `global` extension (before `Local_Extension`). Project extensions then take priority over every stock one. Review them carefully, because a broad pattern there would hijack normal extension dialing.
-
-Verify after the change:
-
-```
-fs_cli> console loglevel debug
-(dial 3100 from a phone)
-→ look for: Regex (PASS) [outbound_blast_dial] destination_number(3100) =~ /^3100$/
-```
+`<X-PRE-PROCESS cmd="include" data="default/*.xml"/>` now sits right after the `global` extension in `dialplan/default.xml`, before `Local_Extension` and the stock conference ranges, so the project extensions (`00_pin_conference`, `01_sequential`, `02_conference`, `03_voicemail`) take priority. Keep their patterns narrow: a broad pattern there hijacks normal dialing.
 
 ### 12.2 Event Socket exposed with the default password
 
@@ -801,9 +792,9 @@ Task 1 uses `ansible.builtin.dnf`, so the playbook fails on Debian/Ubuntu even t
 </include>
 ```
 
-### 12.8 No persistence for runtime data
+### 12.8 Persistence of runtime data
 
-Logs, CDRs, voicemail and recordings live inside the container and are lost on every deploy. See §9.4.
+Logs and CDRs are on the host (`/var/log/freeswitch`), voicemail and FreeSWITCH databases are in named volumes, configuration and CDRs are backed up daily (§15.4). In-call recordings are still not persisted.
 
 ---
 
@@ -819,7 +810,7 @@ Logs, CDRs, voicemail and recordings live inside the container and are lost on e
 | Phone gets `403 Forbidden` | Wrong password, or the domain does not match the server IP | Use the server's IP as domain; `sofia status profile internal reg`; `sofia global siptrace on` |
 | Phone registers but calls fail with `404` / `NO_ROUTE_DESTINATION` | No extension matches | `console loglevel debug`, watch the `Regex` lines |
 | One-way or no audio | RTP blocked, or wrong external IP in SDP | Open UDP 16384–32768; `fs_cli -x 'eval $${external_rtp_ip}'`; set a real IP in `vars.xml` instead of STUN if the server has a static public IP |
-| `3100` doesn't dial anyone | Shadowed by `wb_conferences` | §12.1 |
+| `3100` doesn't dial anyone | Users 1001–1003 not registered | `sofia status profile internal reg` |
 | Silence instead of prompts / MOH | Sound files missing in image | §6, "Sound files" |
 | Container not back after reboot | Podman has no daemon | systemd unit, §6 |
 | Changes "don't apply" | Forgot `reloadxml`, or a stale file still on the server | §9.3, §12.6 |
@@ -871,3 +862,102 @@ Logs, CDRs, voicemail and recordings live inside the container and are lost on e
 - Bridge / `continue_on_fail` / `group_confirm`: <https://developer.signalwire.com/freeswitch/FreeSWITCH-Explained/Dialplan/Variables-Master-List/>
 - Ansible Vault: <https://docs.ansible.com/ansible/latest/vault_guide/index.html>
 - Podman systemd integration: <https://docs.podman.io/en/latest/markdown/podman-generate-systemd.1.html>
+
+---
+
+## 15. Observability, automated tests & backup
+
+Added in Sprint 4. Overview:
+
+```mermaid
+flowchart LR
+    subgraph PBX["kntu_pbx_core"]
+        FS[FreeSWITCH]
+    end
+    LOG["/var/log/freeswitch<br/>freeswitch.log · cdr-csv/*.csv"]
+    FS --> LOG
+
+    subgraph MON["/opt/kntu-pbx-monitoring"]
+        AL[Grafana Alloy] -->|push| LK[(Loki)]
+        NE[node-exporter] -->|scrape| PR[(Prometheus)]
+        LK -->|LogQL| GR[Grafana]
+        PR -->|PromQL| GR
+    end
+    LOG --> AL
+    MT[kntu-pbx-metrics.timer] -->|"kntu_pbx.prom<br/>(textfile)"| NE
+    FS -. "fs_cli · podman stats" .-> MT
+
+    subgraph QA["tests/"]
+        PY[pytest] --> SP[SIPp scenarios]
+    end
+    SP -->|SIP| FS
+
+    BK[kntu-pbx-backup.timer] -->|daily tar.gz| ST[("/var/backups/kntu-pbx")]
+    LOG --> BK
+    CFG["/opt/kntu-pbx-core/freeswitch"] --> BK
+    ST -->|"kntu-pbx-restore.sh --verify / restore"| CFG
+```
+
+### 15.1 Log & metric pipeline
+
+`Ansible/playbook/deploy_monitoring.yml` copies `Ansible/files/monitoring/` to `/opt/kntu-pbx-monitoring`, writes `grafana.env` (admin password, mode 0600) and starts the stack with podman-compose. It then checks that Loki and Prometheus are ready, that `kntu_pbx_up` can be queried in Prometheus, and that Grafana has both data sources.
+
+| File | Purpose |
+|------|---------|
+| `alloy/config.alloy` | `local.file_match` → `loki.source.file` → `loki.process` (extracts `level` from `[WARNING]`, `[ERR]`, …) → `loki.write`. Streams: `{job="freeswitch"}` and `{job="cdr"}` |
+| `loki/loki-config.yml` | single binary, filesystem storage, `127.0.0.1:3100` |
+| `prometheus/prometheus.yml` | scrapes node-exporter (`127.0.0.1:9100`, label `instance="kntu-pbx"`) every 15 s |
+| `grafana/provisioning/` | data sources `Prometheus` (uid `kntu-prometheus`) and `Loki` (uid `kntu-loki`), dashboard provider |
+| `grafana/dashboards/kntu-pbx-overview.json` | the dashboard (§15.2) |
+| `Ansible/files/metrics/kntu-pbx-metrics.py` | runs every 15 s via systemd timer; writes PBX metrics for node-exporter's textfile collector |
+
+PBX metrics (`kntu_pbx_*`):
+
+| Metric | Source |
+|--------|--------|
+| `kntu_pbx_up` | `fs_cli -x status` answers with `UP` |
+| `kntu_pbx_active_calls` | `show calls count` |
+| `kntu_pbx_active_channels` | `show channels count` |
+| `kntu_pbx_registrations` | `show registrations` |
+| `kntu_pbx_container_cpu_percent`, `kntu_pbx_container_memory_bytes`, `kntu_pbx_container_memory_percent` | `podman stats --no-stream` |
+
+### 15.2 Grafana dashboard
+
+*KNTU PBX · Overview* (folder *KNTU PBX*, also the home dashboard). Refresh 30 s, default range 1 h, any range selectable.
+
+| Row | Panels |
+|-----|--------|
+| PBX health | PBX status (UP/DOWN), concurrent calls, registrations, SIP errors in the selected range |
+| Traffic & registrations | calls/channels and registrations over time |
+| SIP errors | errors per interval (Loki: `SIP auth failure` and hangups with a failure cause), recent `WARNING`/`ERR` log lines |
+| Resources | PBX container CPU and memory, host CPU and memory |
+| Call detail records | latest CDR rows |
+
+### 15.3 Automated SIP tests and load test
+
+`tests/test_sip_calls.py` (Pytest) drives `tests/sipp/*.xml` with SIPp; a test passes when SIPp exits with code 0, i.e. every expected SIP message arrived.
+
+| Scenario file | Role |
+|---------------|------|
+| `register.xml` | REGISTER with digest auth; the Contact is SIPp's own port. `expires=0` unregisters |
+| `uac_call.xml` | caller: INVITE → 407 → INVITE + auth → 1xx → 200 → ACK → pause → BYE |
+| `uas_answer.xml` | callee that rings and answers |
+| `uas_reject.xml` | callee that answers `486 Busy Here` |
+| `uas_noanswer.xml` | callee that rings until the PBX sends CANCEL |
+
+Hunting tests register two callees for the same extension (allowed by `multiple-registrations=contact`) from two ports, the first one being the "bad" device. `seq_contacts.lua` returns the contacts in registration order, so the first device is tried first. Every test removes its registrations at the end.
+
+`tests/load/stress_test.py` (run on the server) raises the number of concurrent calls in steps, samples `podman stats` for `kntu_pbx_core` and `show calls count` while each step runs, and writes `tests/load/reports/capacity-<date>.md` / `.csv`. The load is signalling only: SIPp sends SDP but no RTP.
+
+### 15.4 Backup and restore
+
+| Item | Value |
+|------|-------|
+| Script | `/usr/local/sbin/kntu-pbx-backup.sh` (from `Ansible/files/backup/`) |
+| Schedule | `kntu-pbx-backup.timer`, daily 02:30 (+ up to 10 min random delay), `Persistent=true` catches up after downtime |
+| Content | `/opt/kntu-pbx-core/freeswitch` (stored as `freeswitch/`) and `/var/log/freeswitch/cdr-csv` (stored as `cdr-csv/`) |
+| Target | `/var/backups/kntu-pbx/kntu-pbx-YYYYMMDD-HHMMSS.tar.gz` (0600), `latest.tar.gz` symlink, newest `backup_keep` (14) kept |
+| Settings | `/etc/default/kntu-pbx-backup` |
+
+`kntu-pbx-restore.sh --verify [archive]` extracts to a temp directory and checks that the files FreeSWITCH needs to start are there; it changes nothing. `deploy_pbx.yml` runs a backup and this restore test on every deploy. `kntu-pbx-restore.sh <archive>` restores for real: the current config is moved to `freeswitch.before-restore-<date>`, the archive is copied in, CDRs are merged back, the container is restarted and the script waits until `fs_cli status` reports `UP`.
+
