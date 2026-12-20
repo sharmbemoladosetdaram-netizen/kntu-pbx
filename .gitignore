@@ -1,7 +1,7 @@
 # Ansible specific
 *.retry
 ansible.log
-inventory/*.local.yml
+Ansible/inventory/*.local.yml
 
 # Sensitive variables and secrets
 secrets.yml

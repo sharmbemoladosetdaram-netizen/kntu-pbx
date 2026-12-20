@@ -13,7 +13,7 @@
 </extension>
 
 <extension name="voicemail_check_own">
-  <condition field="destination_number" expression="^\*97$">
+  <condition field="destination_number" expression="^\*9[78]$">
     <action application="answer"/>
     <action application="voicemail" data="check default ${domain_name} ${caller_id_number}"/>
     <action application="hangup" data="NORMAL_CLEARING"/>

@@ -3,9 +3,16 @@ services:
   freeswitch:
     image: docker.io/safarov/freeswitch:latest
     container_name: kntu_pbx_core
-    network_mode: "host" 
+    network_mode: "host"
     restart: unless-stopped
     command: ["freeswitch", "-nonat"]
+    # The image has no timezone data and defaults to UTC. Without TZ, every FreeSWITCH timestamp (log lines,
+    # CDRs) is hours off from the host's local time: Fail2Ban then warns about a "timezone problem" and CDRs
+    # do not match logrotate/backup times. Iran has had no DST since 2022, so a POSIX rule is exact and needs
+    # no zoneinfo files in the image (glibc reads TZ= "<+0330>-3:30" as UTC+03:30). Keep it equal to the host's
+    # timezone; with a zone name instead (e.g. Asia/Tehran) mount /usr/share/zoneinfo into the container.
+    environment:
+      TZ: "<+0330>-3:30"
     volumes:
       - ./freeswitch:/etc/freeswitch:Z
       # FreeSWITCH log + CDRs on the host: read by Fail2Ban, Grafana Alloy and the backup job

@@ -6,4 +6,7 @@ maxretry = {{ fail2ban_sip_maxretry }}
 findtime = {{ fail2ban_sip_findtime }}
 bantime = {{ fail2ban_sip_bantime }}
 banaction = {{ fail2ban_sip_banaction }}
-action = {{ fail2ban_sip_action }}
+# FreeSWITCH listens on UDP and TCP. The ban is applied for both transports, otherwise a scanner can
+# continue over TCP (the two actions get their own nftables/iptables sets, hence the distinct names).
+action = %(banaction)s[name=freeswitch-sip-udp, port="5060,5080,5061,5081", protocol=udp]
+         %(banaction)s[name=freeswitch-sip-tcp, port="5060,5080,5061,5081", protocol=tcp]

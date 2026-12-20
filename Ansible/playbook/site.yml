@@ -1,0 +1,9 @@
+---
+# KPBX-43: one playbook run deploys everything - the host preparation with the SIP security
+# (Fail2Ban, log rotation, rate limit), the PBX itself (configuration, container, PowerShell
+# module, backup) and the monitoring stack.
+#
+#   ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/site.yml
+- import_playbook: infrastructure.yml
+- import_playbook: deploy_pbx.yml
+- import_playbook: deploy_monitoring.yml

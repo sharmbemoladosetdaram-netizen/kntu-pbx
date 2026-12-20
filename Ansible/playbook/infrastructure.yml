@@ -12,6 +12,14 @@
     fail2ban_sip_banaction: nftables-multiport
     fail2ban_sip_action: "%(banaction)s[name=freeswitch-sip, port=\"5060,5080,5061,5081\", protocol=udp]"
     security_log_rotate_days: 14
+    # KPBX-35: rate limit on the SIP ports (nftables, per source address). A source that sends
+    # more than sip_ratelimit_pps packets per second (burst: up to sip_ratelimit_burst at once)
+    # has its excess packets dropped; ordinary phones use a few packets per call.
+    sip_ratelimit_pps: 30
+    sip_ratelimit_burst: 100
+    sip_ratelimit_window: 60          # seconds a rate-limited source is tracked
+    sip_ports: [5060, 5061, 5080, 5081]
+    sip_ratelimit_exempt: ["{{ fs_internal_ip | default(ansible_host) }}"]   # the PBX host itself
 
   tasks:
     # --- Debian / Ubuntu packages ---
@@ -24,6 +32,7 @@
           - fuse-overlayfs
           - fail2ban
           - logrotate
+          - nftables
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -46,6 +55,7 @@
           - fuse-overlayfs
           - fail2ban
           - logrotate
+          - nftables
         state: present
       when: ansible_facts["os_family"] == "RedHat"
 
@@ -101,7 +111,7 @@
         owner: root
         group: root
         mode: "0644"
-      notify: Reload fail2ban
+      notify: Restart fail2ban
 
     - name: Deploy FreeSWITCH SIP Fail2Ban jail
       ansible.builtin.template:
@@ -110,7 +120,7 @@
         owner: root
         group: root
         mode: "0644"
-      notify: Reload fail2ban
+      notify: Restart fail2ban
 
     - name: Deploy logrotate configuration for SIP and Fail2Ban logs
       ansible.builtin.template:
@@ -125,6 +135,51 @@
         name: fail2ban
         state: started
         enabled: true
+
+    # --- KPBX-35: rate limit on the SIP ports (nftables) -------------------------------
+    # Fail2Ban bans a scanner after repeated authentication failures; this limit drops the
+    # packets of any single source that exceeds the rate, before FreeSWITCH has to process them.
+    - name: Ensure the nftables include directory exists
+      ansible.builtin.file:
+        path: /etc/nftables.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Deploy the SIP rate limit ruleset
+      ansible.builtin.template:
+        src: ../templates/kntu-sip-guard.nft.j2
+        dest: /etc/nftables.d/kntu-sip-guard.nft
+        owner: root
+        group: root
+        mode: "0644"
+      register: sip_guard
+      notify: Apply SIP rate limit
+
+    - name: Check the SIP rate limit ruleset (syntax only, nothing is applied)
+      ansible.builtin.command: nft --check --file /etc/nftables.d/kntu-sip-guard.nft
+      changed_when: false
+      check_mode: false
+      when: not ansible_check_mode      # in check mode the file is not written
+
+    # nftables.service loads /etc/nftables.d/*.nft at boot (RHEL-family default configuration).
+    # It is only ever started here, never restarted: a restart reloads the whole host ruleset.
+    - name: Load the rate limit at boot (nftables.service)
+      ansible.builtin.systemd:
+        name: nftables
+        state: started
+        enabled: true
+
+    # Reports "changed" (and notifies the handler) when the ruleset is not in the kernel, e.g. on
+    # the first run or after somebody flushed the ruleset by hand.
+    - name: Is the SIP rate limit loaded?
+      ansible.builtin.command: nft list table inet kntu_sip_guard
+      register: sip_guard_loaded
+      changed_when: sip_guard_loaded.rc != 0
+      failed_when: false
+      check_mode: false
+      notify: Apply SIP rate limit
 
     # --- Verification ---
     - name: Verify Podman installation
@@ -160,9 +215,17 @@
           - "PowerShell: {{ pwsh_version.stdout }}"
           - "Fail2Ban freeswitch-sip active"
           - "logrotate dry-run passed"
+          - "SIP rate limit: {{ sip_ratelimit_pps }} packets/s per source address, burst {{ sip_ratelimit_burst }} (applied at the end of this run when it changed)"
 
   handlers:
-    - name: Reload fail2ban
+    # Restart, not reload: fail2ban 1.x "reload" leaves a jail without any actions when its action
+    # definitions change (tested: the ban was recorded but no firewall rule was installed).
+    - name: Restart fail2ban
       ansible.builtin.systemd:
         name: fail2ban
-        state: reloaded
+        state: restarted
+
+    # Applies the whole file in one transaction (it destroys and recreates its own table); the
+    # syntax was checked by the task above, so a broken ruleset never reaches the kernel.
+    - name: Apply SIP rate limit
+      ansible.builtin.command: nft --file /etc/nftables.d/kntu-sip-guard.nft

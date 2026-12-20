@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="ISO-8859-1" ?>
 <!DOCTYPE scenario SYSTEM "sipp.dtd">
-<!-- KPBX-49: callee that rings but never answers; the PBX must CANCEL it after leg_timeout. -->
+<!-- KPBX-49: callee that rings but never answers; the PBX must CANCEL it after leg_timeout.
+     SIPp 3.7 refuses to load a scenario that assigns a variable it never references, hence the
+     single assign_to (it receives the whole match). -->
 <scenario name="KNTU UAS no answer">
   <recv request="INVITE">
     <action>
-      <ereg regexp="([0-9]+)" search_in="hdr" header="CSeq:" assign_to="dummy,invite_cseq"/>
+      <ereg regexp="[0-9]+" search_in="hdr" header="CSeq:" assign_to="invite_cseq"/>
     </action>
   </recv>
 

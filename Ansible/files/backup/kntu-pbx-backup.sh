@@ -34,4 +34,14 @@ ln -sfn "$(basename "$archive")" "$BACKUP_DIR/latest.tar.gz"
 # keep the newest $KEEP archives
 ls -1t "$BACKUP_DIR"/kntu-pbx-*.tar.gz 2>/dev/null | tail -n +"$((KEEP + 1))" | xargs -r rm -f --
 
+# KPBX-58: retention of the call detail records. logrotate (/etc/logrotate.d/kntu-pbx-cdr) renames
+# Master.csv every day to Master.csv-<date> and keeps those files for $RETENTION_DAYS days; files
+# that FreeSWITCH rotated itself (Master.csv.<date>, from before "rotate-on-hup" was switched
+# off) are removed here. Only rotated files older than the retention period are deleted - never
+# the live *.csv files, never anything younger.
+RETENTION_DAYS="${KNTU_CDR_RETENTION_DAYS:-180}"
+if [ -d "$CDR_DIR" ] && [ "$RETENTION_DAYS" -gt 0 ]; then
+    find "$CDR_DIR" -maxdepth 1 -type f \( -name '*.csv-2*' -o -name '*.csv.2*' \) -mtime +"$RETENTION_DAYS" -print -delete
+fi
+
 echo "backup written: $archive ($(du -h "$archive" | cut -f1))"

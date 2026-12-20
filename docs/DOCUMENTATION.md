@@ -38,8 +38,12 @@ KNTU PBX is a telephone exchange built on **[FreeSWITCH](https://freeswitch.org/
 The FreeSWITCH config started as the stock **vanilla** configuration (demo users, demo dial plan, all the default modules). The project then adds its own changes on top:
 
 - `vars.xml`: adds `disable_system_api_commands=true`
-- `dialplan/default/01_sequential.xml`: sequential hunt group on **2222**
-- `dialplan/default/02_conference.xml`: conference rooms **3000–3099** and a dial-out "emergency meeting" on **3100**
+- `dialplan/default/00_pin_conference.xml` + `scripts/conf_entry.lua`: PIN-protected conference rooms **3000–3099** with moderators and *wait for moderator*
+- `dialplan/default/01_sequential.xml` + `scripts/seq_contacts.lua`: sequential hunting of every extension, then voicemail
+- `scripts/merge_to_conf.lua` + `dialplan/default/02_adhoc_conf.xml`: ad-hoc 3-way merge
+- `dialplan/default/02_conference.xml`: dial-out "emergency meeting" (blast dial) on **3100**
+- `dialplan/default/03_voicemail.xml`: voicemail after hunting, `*97` / `*98`
+- `autoload_configs/cdr_csv.conf.xml`, `event_socket.conf.xml`, `logfile.conf.xml`: CDR format, event-socket ACL, log rotation
 
 Everything else under `config/freeswitch` is upstream default config. `vars.xml.orig` holds the untouched original `vars.xml` for comparison. FreeSWITCH does not load it.
 
@@ -119,34 +123,40 @@ kntu-pbx/
 ├── README.md
 ├── docs/DOCUMENTATION.md              # this file
 ├── docs/DEMO.md                       # live demo checklist
-├── tests/                             # SIPp scenarios, Pytest suite, load test (§15.3)
+├── tests/                             # SIPp + Pytest suites, softphone library, load test (§15.3)
 ├── Ansible/
 │   ├── files/podman-compose.yml       # container definition
+│   ├── files/KntuPbxManager/          # PowerShell module + Pester tests (KPBX-40/41/55/59)
+│   ├── files/systemd/                 # kntu-pbx-core.service, kntu-pbx-monitoring.service
 │   ├── files/monitoring/              # Alloy, Loki, Prometheus, node-exporter, Grafana stack (§15)
 │   ├── files/metrics/                 # PBX metrics collector + systemd timer (§15.1)
 │   ├── files/backup/                  # backup / restore scripts + systemd timer (§15.4)
+│   ├── templates/                     # SIP profile, Fail2Ban, logrotate, rate limit, alert rules
 │   ├── inventory/
 │   │   ├── infrastructure.yml         # host + user placeholders
 │   │   └── pbx.yml                    # host, user, passwords placeholders + (unused) vars
 │   └── playbook/
-│       ├── infrastructure.yml         # install Podman stack (Debian + RHEL)
-│       ├── deploy_pbx.yml             # ship config & (re)start container, backups (RHEL only)
-│       └── deploy_monitoring.yml      # monitoring stack (§15)
+│       ├── site.yml                   # all three playbooks in one run
+│       ├── infrastructure.yml         # install Podman stack (Debian + RHEL), Fail2Ban, logrotate, rate limit
+│       ├── deploy_pbx.yml             # ship config, recreate the container only on change, backups
+│       └── deploy_monitoring.yml      # monitoring stack + alert rules (§15)
 └── config/freeswitch/                 # mounted as /etc/freeswitch
     ├── freeswitch.xml                 # root document
     ├── vars.xml                       # global pre-processor variables   (modified)
     ├── vars.xml.orig                  # pristine copy, not loaded
     ├── autoload_configs/              # one file per module (*.conf.xml)
-    ├── sip_profiles/                  # internal.xml, external.xml (+ ipv6 variants)
-    ├── directory/                     # user directory (default domain)
+    ├── sip_profiles/                  # internal.xml (rendered from Ansible/templates), external.xml (+ ipv6 variants)
+    ├── directory/                     # user directory (default domain): 1000–1019
+    ├── scripts/                       # seq_contacts.lua, conf_entry.lua, merge_to_conf.lua
+    ├── sounds/                        # complete 8 kHz Callie set + fa/conf (Persian conference prompts)
     ├── dialplan/
-    │   ├── default.xml                # "default" context
-    │   ├── default/                   # included into the default context
-    │   │   ├── 00_pizza_demo.xml          (stock)
-    │   │   ├── 01_example.com.xml         (stock)
-    │   │   ├── 01_Talking_Clock.xml       (stock)
-    │   │   ├── 01_sequential.xml          (project)
-    │   │   └── 02_conference.xml          (project)
+    │   ├── default.xml                # "default" context (stock extensions without the demo ones)
+    │   ├── default/                   # included into the default context, before the stock extensions
+    │   │   ├── 00_pin_conference.xml      (project: 30XX PIN rooms)
+    │   │   ├── 01_sequential.xml          (project: sequential hunting)
+    │   │   ├── 02_adhoc_conf.xml          (project: ad-hoc merge target)
+    │   │   ├── 02_conference.xml          (project: 3100 blast dial)
+    │   │   └── 03_voicemail.xml           (project: *97 / *98)
     │   ├── public.xml                 # "public" context (unauthenticated inbound)
     │   ├── public/00_inbound_did.xml  # DID 5551212 → 1000 (stock example)
     │   ├── features.xml               # helper context for in-call features
@@ -244,6 +254,16 @@ ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/infrastructure.ym
 | 4 | Verify podman-compose | `podman-compose --version` |
 | 5 | Print versions | `debug` message with both versions |
 
+The playbook continues with the SIP hardening (not only on a fresh server — run it whenever the
+variables below change):
+
+| # | Task | Details |
+|---|------|---------|
+| 6 | PowerShell | Microsoft repository + `powershell` (RHEL family) |
+| 7 | Fail2Ban | filter `freeswitch-sip` and jail `freeswitch-sip` (`/etc/fail2ban/…`); `fail2ban_sip_maxretry` (5), `fail2ban_sip_findtime` (60 s), `fail2ban_sip_bantime` (3600 s); restart of the service when a file changed |
+| 8 | logrotate | `/etc/logrotate.d/kntu-pbx-security` for `freeswitch.log` and `fail2ban.log`, `security_log_rotate_days` (14) |
+| 9 | SIP rate limit (KPBX-35) | `/etc/nftables.d/kntu-sip-guard.nft`, syntax-checked and applied at the end of the run; `sip_ratelimit_pps` (30), `sip_ratelimit_burst` (100), `sip_ratelimit_window` (60), `sip_ports`, `sip_ratelimit_exempt` (the PBX host). `nftables.service` is enabled so the file is loaded at boot (RHEL layout: `/etc/sysconfig/nftables.conf` includes `/etc/nftables.d/*.nft`) |
+
 On RHEL 8/9, `podman-compose` comes from **EPEL**. Enable it first (`dnf install epel-release`) or task 2 fails.
 
 ### 5.3 Playbook: `deploy_pbx.yml`: ship config and (re)start
@@ -252,34 +272,40 @@ On RHEL 8/9, `podman-compose` comes from **EPEL**. Enable it first (`dnf install
 ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/deploy_pbx.yml
 ```
 
-| # | Task | Runs on | Details |
-|---|------|---------|---------|
-| 1 | Ensure packages | server | `dnf`: `podman`, `podman-compose`, `tar`, `gzip`. **RHEL-family only.** |
-| 2 | Create directory | server | `/opt/kntu-pbx-core`, mode `0755` |
-| 3 | Check old compose file | server | `stat /opt/kntu-pbx-core/podman-compose.yml` |
-| 4 | Tear down | server | `podman-compose down` in `/opt/kntu-pbx-core`, only if task 3 found the file. Reported as *changed* when the output contains `Removing` or `Stopping`. |
-| 5 | Compress config | **localhost** | `tar -czf /tmp/freeswitch_config.tar.gz -C {{ playbook_dir }}/../../config freeswitch`. Runs once, without `become`. The path resolves to `<repo>/config`, so you can run the playbook from any working directory. |
-| 6 | Send & extract | server | `unarchive` copies the archive and extracts it into `/opt/kntu-pbx-core/`, producing `/opt/kntu-pbx-core/freeswitch/…` owned by `root:root`. |
-| 7 | Copy compose file | server | `Ansible/files/podman-compose.yml` → `/opt/kntu-pbx-core/podman-compose.yml` (`0644`) |
-| 8 | Start | server | `podman-compose up -d`. Reported as *changed* on `Starting` / `Pulling`. |
-| 9 | Status | server | `podman ps -f name=kntu_pbx_core` |
-| 10 | Print status | server | `debug` of the `podman ps` output |
+| # | Task | Details |
+|---|------|---------|
+| 1 | Ensure packages | `ansible.builtin.package`: `podman`, `podman-compose`, `tar`, `gzip` (apt or dnf) |
+| 2 | Build the archive | **control machine**: `tar -czf <unique temp file> config/freeswitch`. Unique name, so parallel deploys cannot clobber each other; removed at the end |
+| 3 | Stage | unpack the archive into `/opt/kntu-pbx-core/.staging/`, render `sip_profiles/internal.xml` into it |
+| 4 | Compare | `diff -rq` between the staged tree and `/opt/kntu-pbx-core/freeswitch` (ignoring `freeswitch.xml.fsxml` and `tls/`, which FreeSWITCH writes itself) → `same`, `changed` or `absent` |
+| 5 | Replace (only when `changed`/`absent` or `podman-compose.yml` differs) | `podman-compose down`, delete the deployed tree, move the staged tree in place, `podman-compose up -d`. **Active calls are dropped here.** |
+| 6 | Boot unit | install and enable `kntu-pbx-core.service`; starts the stack when the container is not running |
+| 7 | Readiness | waits until `fs_cli -x status` reports `UP` |
+| 8–10 | PowerShell module (with its Pester tests), profile, `Import-Module` line | `/root/.local/share/powershell/Modules/KntuPbxManager`, `/root/.config/powershell` |
+| 11–14 | Backup + retention | scripts, `/etc/default/kntu-pbx-backup` (`backup_keep`, `cdr_retention_days`), timer, `/etc/logrotate.d/kntu-pbx-cdr` (§15.4, §15.6) |
+| 15 | Backup + restore test | runs `kntu-pbx-backup.service` when the deploy changed something or the newest backup is older than a day, then `kntu-pbx-restore.sh --verify` |
 
 **Behaviour to know about:**
 
-- **Every deploy restarts FreeSWITCH**, which drops all active calls. For dial plan or directory changes alone, you can ship the files and run `fs_cli -x reloadxml` instead (see [§9.3](#93-applying-config-changes-without-a-restart)).
-- **Deleted files are not deleted on the server.** `unarchive` only adds and overwrites. If you remove `dialplan/default/foo.xml` from Git, the old copy stays in `/opt/kntu-pbx-core/freeswitch` and keeps loading.
-- The image is pulled only when it is missing locally. `latest` therefore does **not** auto-update. Run `podman pull docker.io/safarov/freeswitch:latest` (or pin a tag) to upgrade.
+- **An unchanged run reports `changed=0` and leaves the container alone** (KPBX-43). The comparison is by content: files changed inside the container by the cmdlets (`Add-FsUser`, `Set-FsSequentialHunt`, …) make the next run ship the repository version again — commit such changes.
+- A changed configuration replaces the deployed tree wholesale, so files deleted from the repository disappear from the server too.
+- The SIP profile is rendered from `Ansible/templates/internal.xml.j2`; `config/freeswitch/sip_profiles/internal.xml` in the repository is not used.
 
-### 5.4 Running only part of a deploy
+### 5.4 Running everything or only part of it
 
-The playbook has no tags yet. To check what would change without applying it:
+`site.yml` imports `infrastructure.yml`, `deploy_pbx.yml` and `deploy_monitoring.yml`, so one run deploys the whole system (KPBX-43):
 
 ```bash
-ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/deploy_pbx.yml --check --diff
+ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/site.yml
 ```
 
-`command` tasks are skipped in check mode, so the output is only a partial preview.
+To check what would change without applying it:
+
+```bash
+ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/deploy_pbx.yml --check
+```
+
+The playbooks have no tags.
 
 ---
 
@@ -312,18 +338,13 @@ services:
 | `command` | `freeswitch -nonat`: skip UPnP / NAT-PMP router probing. This is the hardening step recommended in `README_IMPORTANT.txt`. |
 | `volumes` | `/opt/kntu-pbx-core/freeswitch` → `/etc/freeswitch`; host `/var/log/freeswitch` → log + CDRs (`:z` = shared SELinux label, also read by Alloy); named volumes for databases and voicemail |
 
-**Starting on boot.** Podman has no always-running daemon to honour `restart:` after a reboot. Generate a unit once:
-
-```bash
-cd /opt/kntu-pbx-core
-podman generate systemd --new --name kntu_pbx_core --files
-mv container-kntu_pbx_core.service /etc/systemd/system/
-systemctl daemon-reload && systemctl enable container-kntu_pbx_core.service
-```
-
-Alternatively, enable `podman-restart.service`, which restarts every container whose policy is `always`.
+**Starting on boot.** Podman has no daemon to honour `restart:` after a reboot. `deploy_pbx.yml` and `deploy_monitoring.yml` therefore install systemd units: `kntu-pbx-core.service` and `kntu-pbx-monitoring.service` (oneshot with `RemainAfterExit=yes`, `ExecStart=podman-compose up -d`, `ExecStop=podman-compose down`, after `network-online.target`). They are enabled, so both stacks come back after a reboot; `systemctl restart kntu-pbx-core` restarts the PBX stack. While the host runs, the containers' own `restart: unless-stopped` policy handles crashes.
 
 **SELinux (RHEL family).** If SELinux is enforcing, the container may get *permission denied* reading the bind-mounted config. Add the `:Z` relabel flag to the volume (`./freeswitch:/etc/freeswitch:Z`) or label the directory with `container_file_t`.
+
+**Time zone.** The image contains no timezone data and defaults to UTC. `podman-compose.yml` sets `TZ: "<+0330>-3:30"` (Iran, UTC+03:30, no DST since 2022) so that FreeSWITCH's log lines and CDR timestamps match the host's local time and the times of logrotate, the backups and Fail2Ban. Without it the log is 3 h 30 min behind the host and Fail2Ban warns about a *timezone problem*. If the PBX is deployed in another zone, change the value together with the host's timezone (a zone name such as `Asia/Tehran` needs `/usr/share/zoneinfo` mounted into the container).
+
+**Signals.** PID 1 of the container is the image's `/bin/sh /entrypoint.sh`, not FreeSWITCH; it ignores SIGHUP and stops FreeSWITCH on SIGTERM (`freeswitch -stop`). A signal meant for FreeSWITCH must be sent to the process itself, e.g. `podman exec kntu_pbx_core sh -c 'kill -HUP $(pidof freeswitch)'` — this is what the logrotate `postrotate` script does.
 
 **Sound files.** Demo prompts, music on hold and conference sounds need the FreeSWITCH sound packages inside the container. If calls play silence and the log shows `File … not found` for `.wav` sounds, check the image's documentation for how it installs sounds (environment variables or a mounted sounds directory) and add that to the compose file.
 
@@ -391,7 +412,7 @@ To see any computed value at runtime: `fs_cli -x 'eval $${local_ip_v4}'`.
 - **Formats / streams:** `mod_sndfile`, `mod_native_file`, `mod_local_stream`, `mod_tone_stream`
 - **Scripting / say:** `mod_lua`, `mod_say_en`
 
-`mod_signalwire` is not needed for a private PBX. Comment it out if you don't use SignalWire.
+`mod_signalwire` is not loaded (`modules.conf.xml`): it is not needed for a private PBX and, loaded, it polled the SignalWire cloud every few minutes and logged an `[ERR] Curl Result 28` each time the host has no route to it.
 
 ### 7.4 SIP profiles
 
@@ -423,9 +444,7 @@ The `public` context **cannot** reach extensions or outside lines directly. It o
 | User(s) | Password | Voicemail PIN | Notes |
 |---------|----------|---------------|-------|
 | `1000`–`1019` | `$${default_password}` (= `1234`) | same as the extension number | `user_context=default`, `toll_allow=domestic,international,local`; caller-ID name `Extension 10xx`. Each has a `callgroup` (e.g. `1001` → `techsupport`). |
-| `brian` | `$${default_password}` | `9999` | Demo user, IP-auth from `192.0.2.0/24` |
 | `example.com` | — | — | Gateway (trunk) definition using `default_provider*` vars |
-| `skinny-example` | — | — | Cisco SCCP demo device |
 
 ### 7.6 Dial plan: the `default` context
 
@@ -443,100 +462,86 @@ Order inside `dialplan/default.xml` (abridged):
 | | **`wb_conferences`** | **`^(31\d{2})$`** | Wideband conference `31xx-<domain>@wideband` |
 | | `uwb_`, `cdquality_*` | `32xx`, `33xx`, `35xx`–`38xx` | More conference profiles |
 | | demos | `5000` IVR, `5900`/`5901` park, `9178`–`9198`, `9664` MOH … | Stock demos |
-| line ~768 | **`default/*.xml` included here** | | **Project extensions** |
+| after `extension-intercom` | **`default/*.xml` included here** | | **Project extensions** (see below), before `Local_Extension` |
 | bottom | `refer`, `ruri`, `7004`, `enum`, `acknowledge_call` | | Fallbacks |
 
-The consequence for the project's conference extensions is covered in [§12.1](#121-conference-extensions-are-shadowed-by-stock-ones).
+The project extensions, in the order in which they are tried:
+
+| Extension (file) | Pattern | What it does |
+|------------------|---------|--------------|
+| `kaman_conf_entry` (00_pin_conference.xml) | `^30\d{2}$` **and** a PIN in `kaman_conf_pins` | PIN conference room (§8.2) |
+| `kaman_conf_unprovisioned` (00_pin_conference.xml) | `^30\d{2}$` without PIN | "room not active", hang up |
+| `sequential_hunting_with_confirm` (01_sequential.xml) | every number that is a directory user | sequential hunting of its devices, then voicemail (§8.1) |
+| `adhoc_conf_join` (02_adhoc_conf.xml) | `^conf_(\d+)$` | target of the ad-hoc 3-way merge (§8.4) |
+| `outbound_blast_dial` (02_conference.xml) | `^3100$` | emergency meeting with dial-out (§8.3) |
+| `voicemail_disabled`, `voicemail_leave`, `voicemail_check_own` (03_voicemail.xml) | `VM_GATE_<ext>_off`, `VM_GATE_<ext>_…`, `*97` / `*98` | voicemail (§8.5) |
+
+Only `30XX` is looked up for PIN rooms. An earlier version matched every number that had a PIN, so a PIN stored for `1000` or `2001` turned that extension / call group into a conference room. (Stock extensions that are now shadowed by the project files: `nb_conferences` `30XX` and `vmain` `*98`.)
 
 ---
 
 ## 8. Custom call scenarios
 
-### 8.1 Sequential hunting with confirmation (2222)
+### 8.1 Sequential hunting of every extension
 
-File: `config/freeswitch/dialplan/default/01_sequential.xml`
+Files: `dialplan/default/01_sequential.xml`, `scripts/seq_contacts.lua`, `dialplan/default/03_voicemail.xml`
 
 ```xml
 <extension name="sequential_hunting_with_confirm">
-  <condition field="destination_number" expression="^2222$">
-    <action application="set" data="group_confirm_key=1"/>
+  <condition field="${user_exists(id ${destination_number} ${domain_name})}" expression="^true$">
     <action application="set" data="group_confirm_file=tone_stream://%(200,0,800)"/>
-    <action application="set" data="continue_on_fail=TIMEOUT,NO_ANSWER,USER_NOT_REGISTERED"/>
+    <action application="set" data="continue_on_fail=true"/>
     <action application="set" data="hangup_after_bridge=true"/>
-    <action application="bridge" data="[leg_timeout=15]user/1001"/>
-    <action application="bridge" data="[leg_timeout=15]user/1002"/>
-    <action application="bridge" data="[leg_timeout=15]user/1003"/>
+    <action application="set" data="seq_contacts=${lua($${conf_dir}/scripts/seq_contacts.lua ${destination_number} ${domain_name})}"/>
+    <action application="bridge" data="{leg_timeout=15,execute_on_answer=lua $${conf_dir}/scripts/merge_to_conf.lua hook ${uuid}}${seq_contacts}"/>
+    <action application="set" data="vm_state=${cond('${db(select/kaman_vm_enabled/${destination_number})}' == 'off' ? off : on)}"/>
+    <action application="transfer" data="VM_GATE_${destination_number}_${vm_state} XML default"/>
   </condition>
 </extension>
 ```
-
-**What each line does**
 
 | Action | Effect |
 |--------|--------|
-| `group_confirm_key=1` | When a callee answers, they are **not** connected yet. They must press **1** first. This stops the call from being swallowed by a voicemail box or an accidental answer. |
-| `group_confirm_file=tone_stream://%(200,0,800)` | What the callee hears after answering: a 200 ms 800 Hz beep, which prompts them to press 1 |
-| `continue_on_fail=TIMEOUT,NO_ANSWER,USER_NOT_REGISTERED` | Move on to the next `bridge` only for these hang-up causes. Any **other** failure (for example `USER_BUSY`) **ends** the hunt. |
-| `hangup_after_bridge=true` | Once a bridged call ends, hang up the caller instead of running the next `bridge` |
-| `bridge [leg_timeout=15]user/100X` | Ring that user for at most 15 s |
+| `user_exists(id <number> <domain>)` | The extension matches every dialed number that is a directory user, so it runs instead of the stock `Local_Extension` |
+| `seq_contacts.lua` | `sofia_contact internal/<ext>@<domain>` returns the registered devices of the extension, comma separated; the script turns the commas into `\|`, which makes `bridge` try the devices **one after the other** |
+| `execute_on_answer=lua merge_to_conf.lua hook ${uuid}` | Arms the ad-hoc 3-way merge on every leg (§8.4) |
+| `leg_timeout=15`, `continue_on_fail=true` | Each device rings 15 s; a timeout, reject or missing registration moves on to the next device |
+| `hangup_after_bridge=true` | When the bridged call ends, the caller is hung up instead of falling through to voicemail |
+| `VM_GATE_<ext>_<on/off>` | Nobody answered: the call goes to voicemail unless the extension was switched off with `Disable-FsVoicemail` (`kaman_vm_enabled` realm) |
 
-**Flow**
+The stock `Local_Extension` (`1000`–`1019`) is never reached for directory users; new users created with `Add-FsUser` are callable without widening a pattern.
+
+### 8.2 PIN-protected conference rooms (3000–3099)
+
+Files: `dialplan/default/00_pin_conference.xml`, `scripts/conf_entry.lua`
+
+A room is a `30XX` number that has a PIN in FreeSWITCH's database (`kaman_conf_pins`, set with `Set-FsConferenceRoom`). Dialling it runs `conf_entry.lua`:
 
 ```mermaid
 flowchart TD
-    S([Caller dials 2222]) --> B1{Ring 1001<br/>15 s}
-    B1 -- "answers + presses 1" --> C1([Connected to 1001])
-    B1 -- "TIMEOUT / NO_ANSWER /<br/>not registered" --> B2{Ring 1002<br/>15 s}
-    B2 -- "answers + presses 1" --> C2([Connected to 1002])
-    B2 -- "TIMEOUT / NO_ANSWER /<br/>not registered" --> B3{Ring 1003<br/>15 s}
-    B3 -- "answers + presses 1" --> C3([Connected to 1003])
-    B3 -- fails --> E([Dial plan ends → caller hung up])
-    B1 -- "BUSY / other cause" --> E
-    B2 -- "BUSY / other cause" --> E
+    D([Caller dials 30XX]) --> P{PIN stored?}
+    P -- no --> NA(["room not active" (Persian), hang up])
+    P -- yes --> M{Caller is a moderator?<br/>extension in kaman_conf_moderators}
+    M -- yes --> C1([joined as moderator, no PIN])
+    M -- no --> PIN["PIN prompt (Persian), 3 attempts, 8 s each"]
+    PIN -- wrong 3 times --> REJ(["invalid PIN" (Persian), CALL_REJECTED])
+    PIN -- correct --> W{Moderators configured<br/>and none in the room?}
+    W -- yes --> WAIT["joined with wait-mod:<br/>music on hold until a moderator arrives"]
+    W -- no --> C2([joined])
+    WAIT -.->|moderator joins| C2
 ```
 
-**Testing it**
+- Moderators join without PIN and hear "conference created" when they open the room.
+- With `+flags{wait-mod}` the conference plays music on hold to everybody until a member with the `moderator` flag joins; then the flag is cleared and the meeting starts.
+- A `30XX` number without a PIN is not a room: the caller hears "room not active" and the call ends.
+- The prompts are Persian (`sounds/fa/conf`: `welcome_enter_pin`, `invalid_pin`, `wait_for_moderator`, `conf_created`, `conf_not_active`), 8 kHz / 16-bit mono.
+- `playAndGetDigits()` takes its timeout in **milliseconds**; the script passes `8000`. With the former value `8` the caller had 8 ms after the prompt, every first attempt failed and played the "invalid PIN" prompt.
 
-1. Register `1001`, `1002`, `1003` and a fourth phone (e.g. `1004`).
-2. From `1004`, dial `2222`. `1001` rings.
-3. Answer on `1001` without pressing anything; you hear a beep. Press `1` and the call connects.
-4. Repeat, but let `1001` ring out. After 15 s, `1002` rings.
-5. Unregister `1001`. Dialing `2222` now goes straight to `1002`.
-
-**Variants**
-
-- Treat busy as "try the next one": add `USER_BUSY` to `continue_on_fail`.
-- Ring everyone at once (simultaneous ring): `bridge` with a comma-separated list, `user/1001,user/1002,user/1003`. The first to answer and press 1 wins.
-- Send the call to voicemail at the end: add `<action application="answer"/>` and `<action application="voicemail" data="default ${domain_name} 1001"/>` after the last bridge.
-
-### 8.2 Permanent conference rooms (3000–3099)
-
-File: `config/freeswitch/dialplan/default/02_conference.xml`
-
-```xml
-<extension name="permanent_meeting_rooms">
-  <condition field="destination_number" expression="^(30\d{2})$">
-    <action application="answer"/>
-    <action application="conference" data="$1@default"/>
-  </condition>
-</extension>
-```
-
-- `^(30\d{2})$` matches 3000–3099 and captures the number as `$1`.
-- `conference $1@default` joins (or creates) a conference named, for example, `3005`, using the `default` profile in `autoload_configs/conference.conf.xml`: 8 kHz, 20 ms frames, MOH while alone, PIN-less.
-- Everyone who dials the same number joins the same room. The room exists while at least one member is in it.
-
-In-conference DTMF controls (`caller-controls` group `default` in `conference.conf.xml`):
-
-| Key | Action | Key | Action |
-|-----|--------|-----|--------|
-| `0` | mute / unmute | `*` | deaf + mute |
-| `1` / `2` / `3` | talk volume down / reset / up | `4` / `5` / `6` | listen volume down / reset / up |
-| `7` / `8` / `9` | energy threshold down / reset / up | `#` | leave the conference |
-
-> ⚠️ This extension currently **never runs**. See [§12.1](#121-conference-extensions-are-shadowed-by-stock-ones).
+Room number and PIN are set with `Set-FsConferenceRoom -RoomNumber 30xx -Pin … [-Moderators 1001,1002]`; only `30XX` numbers are accepted.
 
 ### 8.3 Emergency meeting with automatic dial-out (3100)
+
+File: `dialplan/default/02_conference.xml`
 
 ```xml
 <extension name="outbound_blast_dial">
@@ -544,10 +549,8 @@ In-conference DTMF controls (`caller-controls` group `default` in `conference.co
     <action application="conference_set_auto_outcall" data="user/1001"/>
     <action application="conference_set_auto_outcall" data="user/1002"/>
     <action application="conference_set_auto_outcall" data="user/1003"/>
-
     <action application="set" data="conference_auto_outcall_caller_id_name=Emergency_Meeting"/>
     <action application="set" data="conference_auto_outcall_caller_id_number=3100"/>
-
     <action application="answer"/>
     <action application="conference" data="3100@default"/>
   </condition>
@@ -558,42 +561,49 @@ In-conference DTMF controls (`caller-controls` group `default` in `conference.co
 |--------|--------|
 | `conference_set_auto_outcall user/100X` | Adds a dial string to the list FreeSWITCH calls automatically when this caller enters the conference |
 | `conference_auto_outcall_caller_id_name/number` | What the called phones display: `Emergency_Meeting` / `3100` |
-| `conference 3100@default` | Joins room `3100`, then the auto-outcalls go out in parallel |
+| `conference 3100@default` | Joins room `3100`, then the auto-outcalls go out in parallel; everybody who answers lands in the same room |
+
+The member list is managed with `Get-FsConference` / `Set-FsConference -Members …` (validated against the directory, then `reloadxml`).
+
+Useful extra variables, set before `conference`: `conference_auto_outcall_timeout=60` (seconds to ring), `conference_auto_outcall_flags=mute`, `conference_auto_outcall_announce=say:Emergency meeting`, `conference_auto_outcall_profile=default`.
+
+### 8.4 Ad-hoc 3-way merge
+
+Files: `scripts/merge_to_conf.lua`, `dialplan/default/02_adhoc_conf.xml`
+
+Sequential hunting arms `execute_on_answer=lua merge_to_conf.lua hook <caller leg uuid>` on every leg it originates. When that leg is answered:
+
+1. `hook` starts `merge` in its own thread (`luarun`) and returns at once.
+2. `merge` waits until the caller and the answered leg are bridged (up to 15 s).
+3. It looks for another call of the same extension from the **same device** (identical SIP Contact, host and port) that is **on hold** (`callstate HELD`, i.e. the phone sent a re-INVITE with `a=sendonly`).
+4. If there is one, the other party, the caller's new line and the newly answered party are transferred to `conf_<extension> XML default` (→ `conference conf_<extension>@default`), and the caller's held line is hung up.
 
 ```mermaid
 sequenceDiagram
-    participant A as Caller (any extension)
-    participant FS as FreeSWITCH
-    participant U1 as 1001
-    participant U2 as 1002
-    participant U3 as 1003
-
-    A->>FS: dial 3100
-    FS->>A: answer, join conference "3100"
-    par auto outcall
-        FS->>U1: INVITE (From: Emergency_Meeting <3100>)
-        FS->>U2: INVITE (From: Emergency_Meeting <3100>)
-        FS->>U3: INVITE (From: Emergency_Meeting <3100>)
-    end
-    U1-->>FS: answer → joins 3100
-    U2-->>FS: answer → joins 3100
-    U3-->>FS: answer → joins 3100
+    participant A as Phone 1001 (line 1)
+    participant A2 as Phone 1001 (line 2)
+    participant B as 1002
+    participant C as 1003
+    A->>B: call, talking
+    A2->>C: second call, C answers
+    Note over A2: hook fires on C's leg
+    C->>B: merge: both calls -> conf_1001
+    B-->>A: BYE (held line released)
+    Note over A2,C: A (line 2), B and C are in conf_1001
 ```
 
-Useful extra variables, set before `conference`:
+The device check matters because an extension may be registered on several phones (`multiple-registrations=contact`): a call made from a second phone of the same extension must not be merged with the first phone's call. The hold check matters because endpoints may hold several calls at once (console, call-centre softphone, load generator): without it every new call of such an endpoint merged the other calls into a conference and hung up the first of them. One of the three may leave the conference; the other two stay connected.
 
-| Variable | Purpose |
-|----------|---------|
-| `conference_auto_outcall_timeout=60` | Seconds to ring each participant |
-| `conference_auto_outcall_flags=mute` | Join the called parties muted (e.g. announcements) |
-| `conference_auto_outcall_announce=say:Emergency meeting` | Played to each called party before they join |
-| `conference_auto_outcall_profile=default` | Profile used for the outcalls |
+### 8.5 Voicemail
 
-The stock `mad_boss_intercom` extensions in `default.xml` (`0911`, `0912`) are a working reference for this pattern.
+File: `dialplan/default/03_voicemail.xml`
 
-> ⚠️ This extension currently **never runs**: `3100` is caught by the stock `wb_conferences` extension. See [§12.1](#121-conference-extensions-are-shadowed-by-stock-ones).
-
----
+| Number | Behaviour |
+|--------|-----------|
+| `VM_GATE_<ext>_on` | After hunting: `voicemail default <domain> <ext>` (caller leaves a message) |
+| `VM_GATE_<ext>_off` | After hunting with voicemail disabled for the extension: hang up |
+| `*97`, `*98` | `voicemail check default <domain> <caller id>`: the caller's own mailbox, only the voicemail PIN is asked (default PIN = extension number) |
+| `4000` | Stock main menu: asks for mailbox number and PIN |
 
 ## 9. Operations
 
@@ -618,7 +628,7 @@ podman exec kntu_pbx_core fs_cli -x 'status'  # one-shot command
 | `show channels` / `show calls` | Active channels / bridged calls |
 | `uuid_kill <uuid>` | Hang up one call |
 | `originate user/1001 &echo` | Make 1001 ring and connect it to the echo app |
-| `originate user/1001 2222 XML default` | Ring 1001, then send it into extension 2222 |
+| `originate user/1001 9664 XML default` | Ring 1001, then connect it to extension 9664 (music on hold) |
 | `conference list` | All conferences and members |
 | `conference 3005 kick all` | Empty a room |
 | `conference 3005 mute <member_id>` | Mute a member |
@@ -673,7 +683,7 @@ Both profiles should show `RUNNING`.
    ```xml
    <param name="password" value="a-long-random-secret"/>
    ```
-3. The stock `Local_Extension` pattern only covers `1000`–`1019` (`^(10[01][0-9])$`). Widen it in `dialplan/default.xml` so the new user is reachable, e.g. `^(10[0-9][0-9])$`.
+3. Nothing else: sequential hunting matches every directory user (§8.1), so the new extension is callable without touching a pattern.
 4. Deploy (or rsync + `reloadxml`).
 
 ### 10.2 Add a dial plan scenario
@@ -690,7 +700,7 @@ Both profiles should show `RUNNING`.
      </extension>
    </include>
    ```
-2. Pick a number **no stock extension above the include already matches** (see the table in [§7.6](#76-dial-plan-the-default-context)). Ranges still free in the stock dial plan include `21xx`–`29xx` (except `2000`–`2002`), `34xx` and `39xx`.
+2. The project files are included **before** the stock extensions, so they win. Keep patterns narrow: a broad pattern there hijacks normal dialling. Ranges not used anywhere include `21xx`–`29xx` (except `2000`–`2002`), `34xx` and `39xx`.
 3. `reloadxml`, then test from a registered phone. To see which extension matched, run `console loglevel debug` and look for `Regex (PASS)` lines.
 
 ### 10.3 Connect a SIP trunk
@@ -707,7 +717,7 @@ Both profiles should show `RUNNING`.
      </gateway>
    </include>
    ```
-2. Inbound: add a DID rule in `dialplan/public/` (copy `00_inbound_did.xml`) that transfers to an extension or to `2222`.
+2. Inbound: add a DID rule in `dialplan/public/` (copy `00_inbound_did.xml`) that transfers to an extension (e.g. `1001`).
 3. Outbound: add an extension in `default/` that bridges to `sofia/gateway/provider/$1`, gated by `${toll_allow}`.
 4. `sofia profile external rescan`, then `sofia status gateway provider`.
 
@@ -727,8 +737,9 @@ Checklist, most important first:
 | 2 | **Change SIP passwords** | Replace `default_password=1234` in `vars.xml`, or better, give each user a unique random password (§10.1). |
 | 3 | **Change voicemail PINs** | Each user's `vm-password` equals the extension number |
 | 4 | **Firewall** | Allow 5060/5080 and the RTP range only from known networks. Drop 8021 completely. Close 5066/7443/8081/8082 if you don't use WebRTC. |
-| 5 | **fail2ban** | Watch the FreeSWITCH log for `SIP auth failure` and ban the source IP |
-| 6 | **Remove demo content** | Unneeded `directory/default/brian.xml`, `example.com.xml`, `skinny-example.xml`, the demo extensions (`9178`–`9198`, `0911`–`0913`, `9888`/`1616`/`3232` public-conf-via-SIP) and `mod_signalwire` |
+| 5 | **fail2ban** | Jail `freeswitch-sip` (`infrastructure.yml`) bans an IP after `fail2ban_sip_maxretry` failed SIP authentications within `fail2ban_sip_findtime` seconds, on ports 5060/5061/5080/5081 for UDP and TCP. It matches `[WARNING] sofia_reg.c:… SIP auth failure (REGISTER|INVITE) on sofia profile 'internal' for […] from ip <ip>`. These lines are only written with `log-auth-failures=true` in the internal profile (`Ansible/templates/internal.xml.j2`); with the stock `false` FreeSWITCH answers 403 and logs nothing. Fail2Ban never bans the server's own address (`ignoreself`) |
+| 5b | **Rate limit** (done, `infrastructure.yml`) | `/etc/nftables.d/kntu-sip-guard.nft`: per source address at most `sip_ratelimit_pps` (30) SIP packets/s, burst `sip_ratelimit_burst` (100), on the SIP ports; excess packets are dropped, nothing is banned. `nft list table inet kntu_sip_guard` shows the dropped-packet counter |
+| 6 | **Remove demo content** (mostly done) | Removed: `brian.xml`, `skinny-example.xml`, the `pizza_demo` / `ivr_demo` dial plan extensions, `mod_signalwire`. Left: the placeholder trunk `example.com.xml`, demo IVR menus and phrase files (`lang/*/demo`), which nothing references |
 | 7 | **Restrict outbound** | Before adding a trunk, gate outbound calls on `${toll_allow}` and limit international dialing |
 | 8 | **TLS / SRTP** | Set `internal_ssl_enable=true`, provide certificates in `$${certs_dir}`, set `rtp_secure_media=optional` or `mandatory` |
 | 9 | **Secrets in Git** | Keep `ansible_password` / `ansible_become_pass` in Ansible Vault (`secrets.yml` is already in `.gitignore`); prefer SSH keys |
@@ -746,31 +757,19 @@ Checklist, most important first:
 
 ### 12.2 Event Socket exposed with the default password
 
-`listen-ip="::"`, `password="ClueCon"`, the ACL commented out, and host networking. Fix as in [§11](#11-security-hardening), item 1.
+`listen-ip="::"` and `password="ClueCon"` with host networking. Remote connections are refused: `event_socket.conf.xml` sets `apply-inbound-acl` to `loopback.auto` (also FreeSWITCH's default when the parameter is absent), so other hosts get `Access Denied, go away.` — but everything running on the PBX host itself, including the other host-networked containers, may connect with the default password. Change the password as in [§11](#11-security-hardening), item 1.
 
-### 12.3 Malformed `default_password` line in `vars.xml`
+### 12.3 Malformed `default_password` line in `vars.xml` — fixed
 
-```xml
-<X-PRE-PROCESS cmd="set" data="default_password=1234"          <!-- missing />  -->
-<X-PRE-PROCESS cmd="set" data="disable_system_api_commands=true"/>
-```
-
-The pre-processor reads line by line and will probably still accept it, but the line is malformed. Fix it (and pick a real password while you are there):
+The `default_password` line was missing its closing `/>` (FreeSWITCH's pre-processor still read the variable, but the file was not well-formed XML). It is closed now. Pick a real password while you are there:
 
 ```xml
 <X-PRE-PROCESS cmd="set" data="default_password=CHANGE-ME"/>
 ```
 
-### 12.4 `deploy_pbx.yml` is RHEL-only
+### 12.4 `deploy_pbx.yml` was RHEL-only — fixed
 
-Task 1 uses `ansible.builtin.dnf`, so the playbook fails on Debian/Ubuntu even though `infrastructure.yml` supports them. Packages are installed by `infrastructure.yml` anyway, so the simplest fix is to drop task 1. Alternatively, switch it to `ansible.builtin.package`, which picks apt or dnf automatically:
-
-```yaml
-    - name: Ensure required packages are installed
-      ansible.builtin.package:
-        name: [podman, podman-compose, tar, gzip]
-        state: present
-```
+Task 1 used `ansible.builtin.dnf`. Both `deploy_pbx.yml` and `deploy_monitoring.yml` now use `ansible.builtin.package`, which picks apt or dnf automatically. What is still RHEL-specific is only the boot-time loading of the rate limit (the include line in `/etc/sysconfig/nftables.conf`).
 
 ### 12.5 Inventory placeholders
 
@@ -778,9 +777,9 @@ Task 1 uses `ansible.builtin.dnf`, so the playbook fails on Debian/Ubuntu even t
 
 ### 12.6 Stale files and unused variables
 
-- `unarchive` never removes files that were deleted from the repo (§5.3). Either delete `/opt/kntu-pbx-core/freeswitch` before extracting, or use `ansible.posix.synchronize` with `delete: true`.
+- ~~`unarchive` never removes files that were deleted from the repo (§5.3).~~ Fixed: `deploy_pbx.yml` replaces the deployed tree wholesale when it differs (§5.3).
 - `project_dir`, `freeswitch_version` and `pwsh_version` are unused. Either wire them in (`image: docker.io/safarov/freeswitch:{{ freeswitch_version }}` via a template, `{{ project_dir }}` instead of the hard-coded path) or delete them.
-- The config archive goes to a fixed `/tmp/freeswitch_config.tar.gz` on the control machine. Two parallel deploys would overwrite each other's archive.
+- ~~The config archive goes to a fixed `/tmp/freeswitch_config.tar.gz` on the control machine.~~ Fixed: unique temporary name, removed at the end of the run.
 
 ### 12.7 Dial plan fragments without `<include>`
 
@@ -796,6 +795,73 @@ Task 1 uses `ansible.builtin.dnf`, so the playbook fails on Debian/Ubuntu even t
 
 Logs and CDRs are on the host (`/var/log/freeswitch`), voicemail and FreeSWITCH databases are in named volumes, configuration and CDRs are backed up daily (§15.4). In-call recordings are still not persisted.
 
+### 12.9 Sound set was incomplete — fixed
+
+`config/freeswitch/sounds` ships a subset of the FreeSWITCH "callie" 8 kHz prompts. Missing were the music for `hold_music` (`9664` dropped the call with `Unknown source moh`), `ascii/35.wav` and `ascii/42.wav` ("pound"/"star", needed by the voicemail login prompt *enter your ID followed by pound*: the phrase macro failed and the caller got "goodbye"), and `fa/conf/invalid_pin.wav`. Now shipped: `ascii/`, `misc/`, `directory/`, `phonetic-ascii/`, `ivr/ivr-that_was_an_invalid_entry.wav` and `music/8000/`. The PIN-error prompt is the English one until a Persian `invalid_pin.wav` exists; the dial plan uses the variable `invalid_pin_sound`.
+
+### 12.10 Failed authentications were invisible — fixed
+
+With the stock `log-auth-failures=false` a wrong SIP password is answered with 403 and nothing is logged, so Fail2Ban had nothing to match and the Grafana panel *SIP errors* stayed empty. The internal profile now logs `SIP auth failure (REGISTER|INVITE) on sofia profile 'internal' for [user@domain] from ip <ip>` at WARNING level. The Fail2Ban filter was rewritten for this format (the old expressions expected the IP *before* the message and matched nothing) and the jail now bans UDP and TCP. Verified on the test server: five wrong passwords from one address → ban, nftables `reject` rule, `fail2ban.log` entry, `unban` restores service.
+
+### 12.11 Log rotation lost the log handle — fixed
+
+`logrotate` renamed `freeswitch.log`, but FreeSWITCH kept writing to the renamed file: the new `freeswitch.log` was never created and Fail2Ban/Alloy watched an empty path. With the stock `rotate-on-hup=true` a SIGHUP would even make FreeSWITCH delete logrotate's `freeswitch.log.1`, because both use the same names. Now `logfile.conf.xml` has `rotate-on-hup=false` and `rollover=0`, and the `postrotate` script sends SIGHUP to the `freeswitch` process (FreeSWITCH re-opens the file) and runs `fail2ban-client flushlogs`. The rotation itself depends on the host's logrotate run (`systemctl status logrotate.service`).
+
+### 12.12 `show registrations` counts one row per extension — fixed in the metrics
+
+FreeSWITCH's `sip_registrations` table keeps a single row per extension: a second device of the same extension overwrites the row and unregistering that device deletes it, although the other device is still registered. With two phones up, `show registrations` returned `0 total`. `kntu-pbx-metrics.py` therefore counts `sofia status profile internal reg` instead; use the same command when you check registrations by hand.
+
+### 12.13 CDR destination after internal transfers — fixed
+
+A `transfer` inside the dial plan (voicemail, PIN conference) overwrites `destination_number`, so CDRs read `VM_GATE_1002_on` or `KAMAN_CONF_…`. The `kntu` CDR template now uses `sip_req_user` (the dialled number) and falls back to `destination_number` for channels without a SIP request-uri.
+
+### 12.14 Open points found in the acceptance test
+
+- `deploy_pbx.yml` recreates the container only when the configuration differs (§5.3); a run that changes nothing reports `changed=0`.
+- The Grafana admin password in `Ansible/credentials/grafana_admin_password` only applies when Grafana starts with an empty database. If it is changed in the web UI, the monitoring playbook stops at the Grafana check; reset it with `podman exec kntu_mon_grafana grafana cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini admin reset-admin-password '<password>'`.
+- The alert rules notify a webhook (`alert_webhook_url`); by default nothing listens on it.
+- SIP password `1234`, voicemail PIN = extension number, event-socket password `ClueCon` (§12.2): credential decisions, not changed here. Until the SIP password is changed, FreeSWITCH logs `CRIT WARNING: Change default_password in vars.xml!` for every call.
+
+### 12.15 Stacks stayed down after a reboot — fixed
+
+Podman has no daemon: after a reboot of the PBX host neither `kntu_pbx_core` nor the monitoring containers were started (observed on the test server: the PBX was down until somebody deployed again, the monitoring stack stayed down for hours). Both playbooks now install and enable systemd units (`kntu-pbx-core.service`, `kntu-pbx-monitoring.service`) that run `podman-compose up -d`.
+
+### 12.16 PIN prompt timed out after 8 milliseconds — fixed
+
+`conf_entry.lua` passed `8` as the timeout of `session:playAndGetDigits()`. The Lua binding hands the value to `switch_play_and_get_digits` unchanged, and that function counts **milliseconds**. After the prompt the caller had 8 ms: the first attempt always failed, the "invalid PIN" prompt played, and only digits typed during that prompt were picked up by the next attempt. A caller who waited for the prompt to end was rejected. Now `8000`.
+
+### 12.17 A PIN could shadow an extension — fixed
+
+`kaman_conf_entry` matched every dialed number that had a PIN in `kaman_conf_pins`. `Set-FsConferenceRoom -RoomNumber 1000` therefore turned extension 1000 (the operator target) into a PIN prompt, and the test server held such entries for `1000` and `2001`. The lookup is limited to `30XX` and the cmdlet refuses other numbers (`Remove-FsConferenceRoom` still accepts any number, to clean up old entries).
+
+### 12.18 The 3-way merge hijacked calls of other phones of the same extension — fixed
+
+`merge_to_conf.lua` treated every active call of the caller's extension as "the call on hold". Extensions are registered on several devices at once, so an unrelated call on another phone of the same extension was dragged into the conference. The script now compares the SIP Contact (`sip_contact_host:port`) of the two caller legs.
+
+### 12.18b The 3-way merge fired on every concurrent call — fixed
+
+The first device check was not enough: the merge ran for *every* answered call while the device had another active call, held or not. The load test (one endpoint, 40 concurrent calls) lost 20 % of its calls and left a `conf_1018` with orphaned members; consoles and trunks with several calls would have been hit the same way. The merge now requires that the other call is on hold (`callstate HELD`), which is what a phone does before it adds a third person.
+
+### 12.19 A deploy rolled the Sprint 4 fixes back — fixed by unifying the tree
+
+On the test server a deploy from an older checkout replaced the configuration with a version without the Sprint 4 changes (stock CDR template, `rotate-on-hup=true`, no event-socket ACL), because two checkouts had gone separate ways: one held the Sprint 3 work (PIN rooms, ad-hoc merge), the other the Sprint 4 fixes. The repository now contains both.
+
+### 12.20 `deploy_pbx.yml` recreated the container on every run — fixed
+
+The playbook tore the container down and started it again on every run, dropping active calls and reporting `changed` for everything. It now stages the configuration, compares it with the deployed tree and replaces it only when it differs (§5.3); `changed=0` on an unchanged run. `site.yml` deploys host preparation, PBX and monitoring with one command (KPBX-43).
+
+### 12.21 Missing KPBX-40 / 41 / 55 / 57 / 58 / 59 — implemented
+
+`Get-FsRegistration`, `Get-FsActiveCall`, `Get-FsConference`, `Set-FsConference`, comment-based help on every cmdlet, Pester unit tests (`Ansible/files/KntuPbxManager/Tests`, 69 tests, `podman` mocked), Grafana alert rules (§15.5) and CDR retention (§15.6).
+
+### 12.22 Load test exceeded FreeSWITCH's session rate — fixed
+
+`stress_test.py` started all calls of a step within one second; from 40 calls on, FreeSWITCH refused sessions (`Over Session Rate of 30!`, `Error Creating Session`), which measured its `sessions-per-second` limit rather than the capacity. The limit counts call *legs* (two per call), so even the first fix (20 calls per second) tripped it at the 40-call step; the default is now 10 calls per second and all steps complete without a failed call (40 of 40 on the test server, CPU ≈ 4 %, ≈ 180 MB). Steps now start at most `--max-rate` (10) calls per second (the limit counts call legs, two per call).
+
+### 12.23 Deprecated SIP profile parameters — fixed
+
+`rtp-timeout-sec` / `rtp-hold-timeout-sec` are no longer read by FreeSWITCH 1.10; they only produced two warnings per profile on every start. Removed from all four profiles; the timeouts are channel variables (`media_timeout`, `media_hold_timeout`).
+
 ---
 
 ## 13. Troubleshooting
@@ -804,7 +870,6 @@ Logs and CDRs are on the host (`/var/log/freeswitch`), voicemail and FreeSWITCH 
 |---------|--------------|-------------|
 | Playbook fails parsing the inventory | `{{ … }}` placeholders not replaced | §5.1 |
 | `No package podman-compose available` (RHEL) | EPEL not enabled | `dnf install -y epel-release` |
-| `dnf` not found (Ubuntu) | `deploy_pbx.yml` is RHEL-only | §12.4 |
 | Container exits immediately | XML error in config | `podman logs kntu_pbx_core`; look for `[ERR] … XML` with a file and line |
 | `Permission denied` on `/etc/freeswitch` | SELinux label | Add `:Z` to the volume (§6) |
 | Phone gets `403 Forbidden` | Wrong password, or the domain does not match the server IP | Use the server's IP as domain; `sofia status profile internal reg`; `sofia global siptrace on` |
@@ -814,6 +879,13 @@ Logs and CDRs are on the host (`/var/log/freeswitch`), voicemail and FreeSWITCH 
 | Silence instead of prompts / MOH | Sound files missing in image | §6, "Sound files" |
 | Container not back after reboot | Podman has no daemon | systemd unit, §6 |
 | Changes "don't apply" | Forgot `reloadxml`, or a stale file still on the server | §9.3, §12.6 |
+| PBX / Grafana down after a reboot | Nothing starts the stacks | `systemctl status kntu-pbx-core kntu-pbx-monitoring` (both enabled by the playbooks, §12.15) |
+| Caller enters the right PIN and hears "invalid PIN" | Old `conf_entry.lua` (8 ms timeout) | Deploy the current `scripts/conf_entry.lua` (§12.16) |
+| Dialling an extension plays the PIN prompt | A PIN was stored for that number (old behaviour) | `Remove-FsConferenceRoom -RoomNumber <ext>`; the lookup now covers 30XX only (§12.17) |
+| Two unrelated calls end up in one conference | Old `merge_to_conf.lua` (extension instead of device) | Deploy the current script (§12.18) |
+| A phone is silent for a moment, then works again | SIP rate limit: it sent more than 30 packets/s | `nft list table inet kntu_sip_guard` (counter); raise `sip_ratelimit_pps` in `infrastructure.yml` |
+| Grafana check fails with 401 | Admin password changed in the web UI | §12.14 |
+| `conference <room> list` says "not found" | A PIN room's conference is named `<room>-<domain>` | `conference list`, or `Get-FsConference` |
 
 ---
 
@@ -839,11 +911,13 @@ Logs and CDRs are on the host (`/var/log/freeswitch`), voicemail and FreeSWITCH 
 | 1000–1019 | Extensions | stock |
 | 0 / operator | Operator → transfers to `1000` in the `features` context | stock |
 | 2000 / 2001 / 2002 | Call groups sales / support / billing | stock |
-| **2222** | Sequential hunt 1001 → 1002 → 1003 with confirm | project |
-| **3000–3099** | Permanent rooms (*shadowed*) | project |
-| **3100** | Emergency meeting with dial-out (*shadowed*) | project |
+| any extension | Sequential hunting of its devices, then voicemail | project |
+| **3000–3099** | PIN-protected conference rooms (moderators, wait-mod) | project |
+| **3100** | Emergency meeting with dial-out | project |
+| conf_<ext> | Ad-hoc 3-way merge target (internal, not dialled) | project |
 | 30xx / 31xx / 32xx / 33xx | Conferences @ 8 / 16 / 32 / 48 kHz | stock |
-| 4000 / *98 / vmain | Voicemail | stock |
+| 4000 | Voicemail main menu (mailbox + PIN) | stock |
+| *97 / *98 | Own mailbox (PIN only) | project |
 | 5000 | Demo IVR | stock |
 | 5900 / 5901 | Park / unpark | stock |
 | 6000, 60xx | Valet parking | stock |
@@ -900,7 +974,7 @@ flowchart LR
 
 ### 15.1 Log & metric pipeline
 
-`Ansible/playbook/deploy_monitoring.yml` copies `Ansible/files/monitoring/` to `/opt/kntu-pbx-monitoring`, writes `grafana.env` (admin password, mode 0600) and starts the stack with podman-compose. It then checks that Loki and Prometheus are ready, that `kntu_pbx_up` can be queried in Prometheus, and that Grafana has both data sources.
+`Ansible/playbook/deploy_monitoring.yml` copies `Ansible/files/monitoring/` to `/opt/kntu-pbx-monitoring`, writes `grafana.env` (admin password, mode 0600), renders the alert rules and starts the stack with podman-compose. The stack is recreated only when one of these files changed (Grafana reads its provisioning files only at start); otherwise it is just made sure to run. The systemd unit `kntu-pbx-monitoring.service` starts it at boot. The playbook then checks that Loki and Prometheus are ready, that `kntu_pbx_up` can be queried in Prometheus, that Grafana has both data sources and that the two alert rules are provisioned.
 
 | File | Purpose |
 |------|---------|
@@ -908,6 +982,7 @@ flowchart LR
 | `loki/loki-config.yml` | single binary, filesystem storage, `127.0.0.1:3100` |
 | `prometheus/prometheus.yml` | scrapes node-exporter (`127.0.0.1:9100`, label `instance="kntu-pbx"`) every 15 s |
 | `grafana/provisioning/` | data sources `Prometheus` (uid `kntu-prometheus`) and `Loki` (uid `kntu-loki`), dashboard provider |
+| `grafana/provisioning/alerting/alerting.yaml` | rendered from `Ansible/templates/grafana-alerting.yaml.j2`: contact point, notification policy, alert rules (§15.5) |
 | `grafana/dashboards/kntu-pbx-overview.json` | the dashboard (§15.2) |
 | `Ansible/files/metrics/kntu-pbx-metrics.py` | runs every 15 s via systemd timer; writes PBX metrics for node-exporter's textfile collector |
 
@@ -918,7 +993,7 @@ PBX metrics (`kntu_pbx_*`):
 | `kntu_pbx_up` | `fs_cli -x status` answers with `UP` |
 | `kntu_pbx_active_calls` | `show calls count` |
 | `kntu_pbx_active_channels` | `show channels count` |
-| `kntu_pbx_registrations` | `show registrations` |
+| `kntu_pbx_registrations` | `sofia status profile internal reg` (number of registered devices; see §12.12) |
 | `kntu_pbx_container_cpu_percent`, `kntu_pbx_container_memory_bytes`, `kntu_pbx_container_memory_percent` | `podman stats --no-stream` |
 
 ### 15.2 Grafana dashboard
@@ -935,7 +1010,14 @@ PBX metrics (`kntu_pbx_*`):
 
 ### 15.3 Automated SIP tests and load test
 
-`tests/test_sip_calls.py` (Pytest) drives `tests/sipp/*.xml` with SIPp; a test passes when SIPp exits with code 0, i.e. every expected SIP message arrived.
+All suites run against the deployed PBX and need no agent on it. They read the PBX through `fs_cli`: set `KNTU_SSH_HOST` (`root@<pbx>`, key authentication) or run where `podman` can exec into the container.
+
+```bash
+export KNTU_PBX_HOST=192.168.21.52 KNTU_SIP_PASSWORD='…' KNTU_SSH_HOST=root@192.168.21.52
+pytest -v tests/            # SIPp suite + softphone suite (18 tests)
+```
+
+**`tests/test_sip_calls.py`** drives SIPp **3.7+**; a test passes when SIPp exits with 0 (every expected message arrived):
 
 | Scenario file | Role |
 |---------------|------|
@@ -944,10 +1026,25 @@ PBX metrics (`kntu_pbx_*`):
 | `uas_answer.xml` | callee that rings and answers |
 | `uas_reject.xml` | callee that answers `486 Busy Here` |
 | `uas_noanswer.xml` | callee that rings until the PBX sends CANCEL |
+| `ooc_notify.xml` | answers FreeSWITCH's unsolicited MWI NOTIFY |
 
-Hunting tests register two callees for the same extension (allowed by `multiple-registrations=contact`) from two ports, the first one being the "bad" device. `seq_contacts.lua` returns the contacts in registration order, so the first device is tried first. Every test removes its registrations at the end.
+Hunting tests register two callees for the same extension (`multiple-registrations=contact`) from two ports; `seq_contacts.lua` returns the contacts in registration order. The conference test dials `3100` and checks the membership.
 
-`tests/load/stress_test.py` (run on the server) raises the number of concurrent calls in steps, samples `podman stats` for `kntu_pbx_core` and `show calls count` while each step runs, and writes `tests/load/reports/capacity-<date>.md` / `.csv`. The load is signalling only: SIPp sends SDP but no RTP.
+**`tests/test_pbx_features.py`** uses the pure-Python softphones of `tests/onserver/pbxtest.py` (REGISTER with digest auth, RFC 2833 DTMF, real audio), because SIPp can only send DTMF through a raw socket (root) and the ad-hoc merge needs one phone holding two calls: PIN room (right / wrong PIN, unprovisioned, wait for moderator, no shadowing of an extension), 3-way merge (a held call on the same phone merges; concurrent calls without hold and another phone of the same extension do not; one leaves / two stay), blast dial, voicemail (`*98`, disabled, unanswered).
+
+**`tests/onserver/acceptance.py`** (34 checks, KPBX-44) runs **on the PBX server** (`python3 acceptance.py`): core, profiles, registration, media path, extension call, voicemail (leave / `*98` / disabled), PIN room, unprovisioned room, blast dial, ad-hoc merge.
+
+**`tests/onserver/pbxtest.py scan`** emulates a SIP scanner: `--mode register` (bad passwords → Fail2Ban), `--mode flood` (packet flood → rate limit).
+
+**Load / stress test** (KPBX-51, on the PBX server, needs `podman` and `sipp`; use the server's address, not `127.0.0.1`):
+
+```bash
+KNTU_PBX_HOST=192.168.21.52 KNTU_TEST_LOCAL_IP=192.168.21.52 KNTU_SIP_PASSWORD='…' python3 tests/load/stress_test.py --steps 5,10,20,40 --hold 20
+```
+
+Calls are started at up to `--max-rate` (10) per second (FreeSWITCH's `sessions-per-second` is 30, and it counts every call leg). Each step holds N concurrent calls while `podman stats` and `show calls count` are sampled; the report goes to `tests/load/reports/`. The load is signalling only: SIPp sends SDP but no RTP.
+
+**PowerShell unit tests** (KPBX-59): `Invoke-Pester /root/.local/share/powershell/Modules/KntuPbxManager/Tests` — 69 tests without a container (`podman` is replaced by a function).
 
 ### 15.4 Backup and restore
 
@@ -959,5 +1056,26 @@ Hunting tests register two callees for the same extension (allowed by `multiple-
 | Target | `/var/backups/kntu-pbx/kntu-pbx-YYYYMMDD-HHMMSS.tar.gz` (0600), `latest.tar.gz` symlink, newest `backup_keep` (14) kept |
 | Settings | `/etc/default/kntu-pbx-backup` |
 
-`kntu-pbx-restore.sh --verify [archive]` extracts to a temp directory and checks that the files FreeSWITCH needs to start are there; it changes nothing. `deploy_pbx.yml` runs a backup and this restore test on every deploy. `kntu-pbx-restore.sh <archive>` restores for real: the current config is moved to `freeswitch.before-restore-<date>`, the archive is copied in, CDRs are merged back, the container is restarted and the script waits until `fs_cli status` reports `UP`.
+`kntu-pbx-restore.sh --verify [archive]` extracts to a temp directory and checks that the files FreeSWITCH needs to start are there; it changes nothing. `deploy_pbx.yml` runs a backup and this restore test when the deploy changed something or the newest backup is older than a day. `kntu-pbx-restore.sh <archive>` restores for real: the current config is moved to `freeswitch.before-restore-<date>`, the archive is copied in, CDR rows missing from the live files are appended (live CDRs are never overwritten), the container is restarted and the script waits until `fs_cli status` reports `UP`.
 
+### 15.5 Alert rules (KPBX-57)
+
+`Ansible/templates/grafana-alerting.yaml.j2` is rendered to `/opt/kntu-pbx-monitoring/grafana/provisioning/alerting/alerting.yaml`; Grafana loads it at start (the monitoring stack is recreated when the file changes). Folder *KNTU PBX*, evaluated every minute:
+
+| Rule | Query | Condition | For | No data |
+|------|-------|-----------|-----|---------|
+| KNTU PBX service is down | `max(kntu_pbx_up)` (Prometheus) | `< 1` | 2 min | Alerting (metric missing = collector or host down) |
+| KNTU PBX SIP errors increasing | `sum(count_over_time({job="freeswitch"} \|~ \`SIP auth failure\|Hangup .*\[(…)\]\` [5m]))` (Loki) | `> alert_sip_errors_threshold` (20) | 1 min | OK (no error line is the normal state) |
+
+Notifications go through the contact point `kntu-pbx-ops` (webhook POST to `alert_webhook_url`, default `http://127.0.0.1:9099/kntu-pbx-alerts`). Inventory variables (with the `pbx_` prefix) or `-e`: `alert_webhook_url`, `alert_sip_errors_threshold`, `alert_sip_errors_window`. States are shown under *Alerting → Alert rules*; the API: `/api/v1/provisioning/alert-rules`, `/api/alertmanager/grafana/api/v2/alerts`.
+
+### 15.6 Retention of logs and CDRs (KPBX-58)
+
+| Data | Mechanism | Variable | Default |
+|------|-----------|----------|---------|
+| `freeswitch.log`, `fail2ban.log` | `/etc/logrotate.d/kntu-pbx-security` (`infrastructure.yml`), daily, compressed | `security_log_rotate_days` | 14 days |
+| CDR files (`*.csv` in `cdr-csv/`) | `/etc/logrotate.d/kntu-pbx-cdr` (`deploy_pbx.yml`): renamed daily to `<name>.csv-<date>`, compressed the next day, deleted after N days; the `postrotate` hook runs `cdr_csv rotate`, which makes `mod_cdr_csv` close and re-open its files (it keeps them open — renaming alone leaves the records going into the renamed file) | `cdr_retention_days` | 180 days |
+| CDR files that FreeSWITCH rotated itself (`*.csv.<date>`) | the daily backup run removes them when older than N days | `KNTU_CDR_RETENTION_DAYS` in `/etc/default/kntu-pbx-backup` | 180 days |
+| backups | `kntu-pbx-backup.sh` keeps the newest N archives | `backup_keep` | 14 |
+
+Nothing younger than the retention period is deleted; the live `*.csv` files are never touched.

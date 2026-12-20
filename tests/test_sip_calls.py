@@ -6,17 +6,15 @@ uses SIPp's exit code as the verdict (0 = every expected message was seen).
 Run:  KNTU_PBX_HOST=<ip> KNTU_SIP_PASSWORD=<pw> pytest -v tests/
 """
 import os
-import shutil
 import subprocess
 import time
 
 import pytest
 
-from sipp_helper import describe
+from sipp_helper import describe, fs_cli
 
 HUNT_LEG_TIMEOUT = int(os.environ.get("KNTU_HUNT_TIMEOUT", "15"))  # leg_timeout in 01_sequential.xml
-CONF_ROOM = os.environ.get("KNTU_CONF_ROOM", "3050")               # 3000-3099, see 02_conference.xml
-CONTAINER = os.environ.get("KNTU_PBX_CONTAINER")                   # optional: verify via fs_cli
+BLAST_DIAL_ROOM = os.environ.get("KNTU_BLAST_DIAL_ROOM", "3100")   # emergency meeting, see 02_conference.xml
 
 
 def port(cfg, offset):
@@ -99,19 +97,22 @@ def test_hunting_reject_moves_to_next_contact(sipp, cfg, callee):
     assert elapsed < HUNT_LEG_TIMEOUT + 2 + 5, "reject should not wait for the leg timeout"
 
 
-# --- KPBX-49: conference -------------------------------------------------------
+# --- KPBX-49 / 41: conference --------------------------------------------------
 
 @pytest.mark.conference
 def test_conference_join(sipp, cfg):
-    """Dialling a permanent room is answered and the caller joins the conference."""
-    proc = sipp.start_call(CONF_ROOM, port(cfg, 5), hold_ms=6000, timeout=30)
+    """Dialling the emergency-meeting room 3100 is answered and the caller joins the conference.
+
+    30XX rooms are PIN-protected (KPBX-37) and are tested with DTMF in test_pbx_features.py;
+    SIPp cannot send DTMF without root.  Members of the blast dial that are not registered
+    (1001-1003 here) are simply not called into the room.
+    """
+    proc = sipp.start_call(BLAST_DIAL_ROOM, port(cfg, 5), hold_ms=8000, timeout=30)
     members = None
-    if CONTAINER and shutil.which("podman"):
+    if fs_cli("status") is not None:               # fs_cli available (ssh or local podman)
         time.sleep(3)
-        out = subprocess.run(["podman", "exec", CONTAINER, "fs_cli", "-x", f"conference {CONF_ROOM} list"],
-                             capture_output=True, text=True, timeout=15)
-        members = out.stdout
+        members = fs_cli(f"conference {BLAST_DIAL_ROOM} count")
     wait(proc, 40)
     assert proc.returncode == 0, f"conference call failed:\n{describe(proc)}"
     if members is not None:
-        assert cfg.caller in members, f"caller {cfg.caller} not listed in conference {CONF_ROOM}:\n{members}"
+        assert members.strip().split()[:1] == ["1"], f"caller not alone in conference {BLAST_DIAL_ROOM}: {members!r}"

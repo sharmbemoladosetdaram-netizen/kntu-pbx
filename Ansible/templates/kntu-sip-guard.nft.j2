@@ -1,0 +1,31 @@
+#!/usr/sbin/nft -f
+# KNTU PBX - KPBX-35: rate limit for the SIP ports (deployed by Ansible/playbook/infrastructure.yml).
+#
+# FreeSWITCH itself has no per-caller rate limit, and Fail2Ban only reacts *after* repeated
+# authentication failures.  This rule drops the packets of a single source address that sends
+# more than {{ sip_ratelimit_pps }} SIP packets per second (token bucket: up to {{ sip_ratelimit_burst }}
+# packets may arrive at once).  Ordinary phones never come near this: a call setup is a handful
+# of packets, a REGISTER refresh a few per minute.  The limit is per source address, so one
+# flooding host does not slow down the other clients.
+#
+# The rule only ever "drop"s; it has no "accept" verdict, so it does not interfere with other
+# base chains (Fail2Ban's f2b-chain, firewalld).  Its counter shows how many packets were dropped.
+#
+# Only the SIP ports are limited, UDP and TCP.  Traffic from the PBX host itself (on-server
+# tests, loopback tools) is excluded.
+#
+# Loaded at boot by nftables.service (/etc/sysconfig/nftables.conf includes /etc/nftables.d/*.nft)
+# and applied by the playbook.  Re-applying is safe: the table is destroyed and recreated in
+# one transaction.
+
+destroy table inet kntu_sip_guard
+
+table inet kntu_sip_guard {
+	chain input {
+		type filter hook input priority -10; policy accept;
+		meta l4proto { tcp, udp } th dport { {{ sip_ports | join(', ') }} } \
+			ip saddr != { 127.0.0.0/8, {{ sip_ratelimit_exempt | join(', ') }} } \
+			meter sip_flood { ip saddr timeout {{ sip_ratelimit_window }}s limit rate over {{ sip_ratelimit_pps }}/second burst {{ sip_ratelimit_burst }} packets } \
+			counter drop
+	}
+}

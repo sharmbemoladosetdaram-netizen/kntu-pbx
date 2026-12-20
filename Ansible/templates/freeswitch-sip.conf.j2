@@ -1,5 +1,18 @@
 [Definition]
-failregex = ^.*\[(?:WARNING|ERR|NOTICE)\].*sofia.*<HOST>.*(?:Authentication failed|SIP auth failure|auth failure|bad password|invalid user).*$
-            ^.*\[(?:WARNING|ERR|NOTICE)\].*sofia_reg.*<HOST>.*(?:failed|denied|unauthorized).*$
-            ^.*\[(?:WARNING|ERR|NOTICE)\].*sofia.*(?:REGISTER|INVITE).*from\s+<HOST>.*(?:401|403|407|rejected|forbidden).*$
+# KPBX-35: FreeSWITCH SIP authentication failures. Requires log-auth-failures=true in the internal SIP
+# profile (Ansible/templates/internal.xml.j2), otherwise a wrong password is answered with 403 and
+# nothing is logged.
+#
+# FreeSWITCH writes (timestamps and the CPU figure in front are handled by the date template):
+#   [WARNING] sofia_reg.c:1787 SIP auth failure (REGISTER) on sofia profile 'internal' for ['1001'@192.168.21.52] from ip 192.168.20.45
+#   [WARNING] sofia_reg.c:1787 SIP auth failure (INVITE) on sofia profile 'internal' for ['1001'@192.168.21.52] from ip 192.168.20.45
+#   [WARNING] sofia_reg.c:3210 Can't find user [1001@192.168.21.52] from 192.168.20.45
+#   [WARNING] sofia_reg.c:2406 IP 192.168.20.45 Rejected by register acl "domains"
+#   (older builds)      SIP auth failure (REGISTER/407) for 1001@192.168.21.52 from 192.168.20.45:5060
+# "SIP auth challenge (...)" lines belong to successful registrations and calls (every REGISTER and INVITE is
+# challenged first) and must NOT match, otherwise every legitimate phone would be banned.
+failregex = ^.*\[WARNING\]\s+sofia_reg\.c:\d+\s+SIP auth failure \((?:REGISTER|INVITE)\) on sofia profile '[^']*' for \[[^\]]*\] from ip <HOST>\s*$
+            ^.*\[WARNING\]\s+sofia_reg\.c:\d+\s+SIP auth failure \((?:REGISTER|INVITE)(?:/\d+)?\) for [^ ]+ from <HOST>:\d+\s*$
+            ^.*\[WARNING\]\s+sofia_reg\.c:\d+\s+Can't find user \[[^\]]*\] from <HOST>\s*$
+            ^.*\[WARNING\]\s+sofia_reg\.c:\d+\s+IP <HOST> Rejected by (?:register|user) acl .*$
 ignoreregex =

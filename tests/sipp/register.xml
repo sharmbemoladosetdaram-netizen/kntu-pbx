@@ -43,4 +43,10 @@
   </send>
 
   <recv response="200"/>
+
+  <!-- FreeSWITCH answers every REGISTER with an unsolicited MWI NOTIFY (Event: message-summary) to the
+       new contact, retransmitted for ~30 s until it gets a 200 OK. Stay on the port for a moment so that
+       the out-of-call scenario (ooc_notify.xml, passed with -oocsf) can answer it here; a UAS started
+       afterwards on the same port then only ever sees its INVITE. -->
+  <pause milliseconds="1000"/>
 </scenario>

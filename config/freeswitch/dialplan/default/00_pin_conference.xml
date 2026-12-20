@@ -1,67 +1,30 @@
-<extension name="kaman_conf_lookup">
-      <condition field="destination_number" expression="^(\d+)$"/>
-      <condition field="${db(select/kaman_conf_pins/${destination_number})}" expression="^.+$">
-        <action application="set" data="target_ext=${destination_number}"/>
-        <action application="set" data="conf_pin=${db(select/kaman_conf_pins/${destination_number})}"/>
-        <action application="set" data="sounds_dir=/etc/freeswitch/sounds/fa/conf"/>
-        <action application="transfer" data="KAMAN_CONF_STAGE_${conf_pin} XML default"/>
-      </condition>
-    </extension>
+<!--
+  KPBX-37 / KPBX-56: PIN-protected conference rooms (30XX).
 
-    <extension name="kaman_conf_has_pin">
-      <condition field="destination_number" expression="^KAMAN_CONF_STAGE_(.+)$">
-        <action application="set" data="expected_pin=$1"/>
-        <action application="answer"/>
-        <action application="transfer" data="KAMAN_CONF_ROOM_${target_ext} XML default"/>
-      </condition>
-    </extension>
+  A room is a number 30XX that has a PIN in the mod_db realm kaman_conf_pins
+  (Set-FsConferenceRoom).  Dialling it runs scripts/conf_entry.lua: moderators join without a PIN,
+  everybody else must enter the PIN and waits for a moderator when one is designated.
 
-    <extension name="kaman_conf_room_check">
-      <condition field="destination_number" expression="^KAMAN_CONF_ROOM_(\d+)$">
-        <action application="set" data="room_id=$1"/>
-        <action application="set" data="member_cnt=${conference($1-${domain_name} count)}"/>
-        <action application="set" data="is_live=${cond(${member_cnt} > 0 ? active : inactive)}"/>
-        <action application="transfer" data="KAMAN_CONF_ROLE_${caller_id_number}_${room_id}_${is_live} XML default"/>
-      </condition>
-    </extension>
+  Only the 30XX range is looked up.  An earlier version matched every number that had a PIN, so a
+  PIN stored for "1000" or "2001" silently turned that extension / call group into a conference
+  room and the extension could no longer be called.
+-->
+<extension name="kaman_conf_entry">
+  <condition field="destination_number" expression="^30\d{2}$"/>
+  <condition field="${db(select/kaman_conf_pins/${destination_number})}" expression="^(\d{3,10})$">
+    <action application="set" data="conf_room=${destination_number}"/>
+    <action application="set" data="conf_pin=$1"/>
+    <action application="lua" data="$${conf_dir}/scripts/conf_entry.lua"/>
+  </condition>
+</extension>
 
-    <extension name="kaman_conf_moderator">
-      <condition field="destination_number" expression="^KAMAN_CONF_ROLE_(\d+)_\1_.*$">
-        <action application="db" data="insert/kaman_conf_active/$1/active"/>
-        <action application="set" data="conference_member_flags=moderator"/>
-        <action application="answer"/>
-        <action application="playback" data="${sounds_dir}/conf_created.wav"/>
-        <action application="conference" data="$1-${domain_name}@default+flags{moderator}"/>
-      </condition>
-    </extension>
-
-    <extension name="kaman_conf_member_active">
-      <condition field="destination_number" expression="^KAMAN_CONF_ROLE_\d+_(\d+)_active$">
-        <action application="set" data="room_id=$1"/>
-        <action application="answer"/>
-        <action application="play_and_get_digits" data="3 10 3 5000 # ${sounds_dir}/welcome_enter_pin.wav ${sounds_dir}/invalid_pin.wav entered_pin \d+"/>
-        <action application="set" data="pin_match=${cond(${entered_pin} == ${expected_pin} ? YES : NO)}"/>
-        <action application="transfer" data="KAMAN_CONF_VERIFY_${room_id}_${pin_match} XML default"/>
-      </condition>
-    </extension>
-
-    <extension name="kaman_conf_verify_pin">
-      <condition field="destination_number" expression="^KAMAN_CONF_VERIFY_(\d+)_YES$">
-        <action application="conference" data="$1-${domain_name}@default"/>
-      </condition>
-    </extension>
-
-    <extension name="kaman_conf_wrong_pin">
-      <condition field="destination_number" expression="^KAMAN_CONF_VERIFY_\d+_.*$">
-        <action application="playback" data="${sounds_dir}/invalid_pin.wav"/>
-        <action application="hangup" data="CALL_REJECTED"/>
-      </condition>
-    </extension>
-
-    <extension name="kaman_conf_inactive">
-      <condition field="destination_number" expression="^KAMAN_CONF_ROLE_\d+_\d+_.*$">
-        <action application="answer"/>
-        <action application="playback" data="${sounds_dir}/conf_not_active.wav"/>
-        <action application="hangup" data="NORMAL_TEMPORARY_FAILURE"/>
-      </condition>
-    </extension>
+<!-- A 30XX number without a PIN is not a room: tell the caller and hang up (KPBX-37: 30XX rooms
+     are only entered with a valid PIN). 3100 is the blast-dial meeting, see 02_conference.xml. -->
+<extension name="kaman_conf_unprovisioned">
+  <condition field="destination_number" expression="^30\d{2}$"/>
+  <condition field="${db(select/kaman_conf_pins/${destination_number})}" expression="^$">
+    <action application="answer"/>
+    <action application="playback" data="$${sounds_dir}/fa/conf/conf_not_active.wav"/>
+    <action application="hangup" data="NORMAL_TEMPORARY_FAILURE"/>
+  </condition>
+</extension>
