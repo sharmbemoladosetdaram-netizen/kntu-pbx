@@ -8,7 +8,7 @@ Metrics:
   kntu_pbx_up                        1 if the container answers fs_cli, else 0
   kntu_pbx_active_calls              bridged calls     (fs_cli: show calls count)
   kntu_pbx_active_channels           channels / legs   (fs_cli: show channels count)
-  kntu_pbx_registrations             SIP registrations (fs_cli: show registrations)
+  kntu_pbx_registrations             SIP registrations (fs_cli: sofia status profile internal reg)
   kntu_pbx_container_cpu_percent     podman stats CPU %
   kntu_pbx_container_memory_bytes    podman stats memory usage
   kntu_pbx_container_memory_percent  podman stats memory %
@@ -22,6 +22,7 @@ import tempfile
 
 CONTAINER = os.environ.get("KNTU_PBX_CONTAINER", "kntu_pbx_core")
 OUT_FILE = os.environ.get("KNTU_PBX_METRICS_FILE", "/var/lib/kntu-pbx/metrics/kntu_pbx.prom")
+SIP_PROFILE = os.environ.get("KNTU_SIP_PROFILE", "internal")
 TIMEOUT = 10
 
 UNITS = {
@@ -46,6 +47,23 @@ def total(output):
     """fs_cli 'show ...' output ends with '<N> total.'"""
     m = re.search(r"(\d+)\s+total\.", output)
     return int(m.group(1)) if m else None
+
+
+def registrations():
+    """Number of devices registered on the SIP profile.
+
+    `show registrations` reads FreeSWITCH's sip_registrations table, which keeps ONE row per extension:
+    a second device of the same extension overwrites the row, and unregistering that device deletes it,
+    so the extension disappears although its other device is still registered (0 while phones are up).
+    The profile's own registration list shows every binding.
+    """
+    code, out = fs_cli(f"sofia status profile {SIP_PROFILE} reg")
+    if code == 0:
+        m = re.search(r"Total items returned:\s*(\d+)", out)
+        if m:
+            return int(m.group(1))
+        return len(re.findall(r"^User:", out, re.M))
+    return total(fs_cli("show registrations")[1])
 
 
 def parse_size(text):
@@ -92,7 +110,7 @@ def main():
     if up:
         add("kntu_pbx_active_calls", "Active bridged calls.", total(fs_cli("show calls count")[1]))
         add("kntu_pbx_active_channels", "Active channels (call legs).", total(fs_cli("show channels count")[1]))
-        add("kntu_pbx_registrations", "Active SIP registrations.", total(fs_cli("show registrations")[1]))
+        add("kntu_pbx_registrations", "Active SIP registrations.", registrations())
 
     stats = container_stats()
     add("kntu_pbx_container_cpu_percent", "CPU usage of the PBX container in percent.", stats.get("cpu"))

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="ISO-8859-1" ?>
+<!DOCTYPE scenario SYSTEM "sipp.dtd">
+<!-- Out-of-call requests: FreeSWITCH pushes an unsolicited MWI NOTIFY to every new contact and
+     retransmits it for ~30 s until it is answered. A new instance of this scenario is created for
+     each such request, so it is neither taken for the call nor counted as a failed call. -->
+<scenario name="answer out-of-dialog NOTIFY">
+  <recv request="NOTIFY"/>
+
+  <send>
+    <![CDATA[
+      SIP/2.0 200 OK
+      [last_Via:]
+      [last_From:]
+      [last_To:]
+      [last_Call-ID:]
+      [last_CSeq:]
+      Contact: <sip:[local_ip]:[local_port];transport=[transport]>
+      Content-Length: 0
+
+    ]]>
+  </send>
+</scenario>

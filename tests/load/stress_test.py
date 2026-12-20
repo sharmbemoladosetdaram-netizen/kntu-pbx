@@ -7,7 +7,9 @@ the container's CPU / RAM (podman stats) and FreeSWITCH's active call count.
 The result is a capacity report (Markdown + CSV) under tests/load/reports/.
 
 Run ON THE PBX SERVER (needs podman + sipp), e.g.:
-  KNTU_PBX_HOST=127.0.0.1 KNTU_SIP_PASSWORD=<pw> python3 tests/load/stress_test.py --steps 5,10,20,40 --hold 20
+  KNTU_PBX_HOST=<server IP> KNTU_TEST_LOCAL_IP=<server IP> KNTU_SIP_PASSWORD=<pw> \
+      python3 tests/load/stress_test.py --steps 5,10,20,40 --hold 20
+(FreeSWITCH binds the server's IP address only, so 127.0.0.1 does not work on the server.)
 """
 import argparse
 import csv
@@ -66,6 +68,12 @@ def main():
     ap.add_argument("--pause", type=int, default=10, help="seconds of rest between steps")
     ap.add_argument("--container", default="kntu_pbx_core")
     ap.add_argument("--sample", type=float, default=2.0, help="sampling interval in seconds")
+    ap.add_argument("--max-rate", type=int, default=10,
+                    help="calls per second SIPp starts a step with (default 10). FreeSWITCH creates at most "
+                         "30 sessions per second (sessions-per-second in switch.conf.xml) and counts every call "
+                         "leg as a session, so more than 15 calls per second exceed it and FreeSWITCH refuses "
+                         "calls (\"Over Session Rate\", \"Error Creating Session\") - that would measure "
+                         "the throttle, not the capacity")
     args = ap.parse_args()
 
     cfg = SippConfig()
@@ -96,10 +104,14 @@ def main():
 
             t = threading.Thread(target=sampler, daemon=True)
             t.start()
+            # start the calls at max --max-rate per second so the step measures concurrent calls and not
+            # FreeSWITCH's sessions-per-second throttle (default 30, see the help text)
+            rate = min(n, args.max_rate)
             res = sipp.run("uac_call.xml", uac_port,
-                           keys={"caller": cfg.caller, "dest": cfg.callee, "hold": args.hold * 1000},
-                           auth_user=cfg.caller, calls=n, timeout=args.hold + 120,
-                           extra=["-l", str(n), "-r", str(n), "-rp", "1000"])
+                           keys={"caller": cfg.caller, "dest": cfg.callee},
+                           auth_user=cfg.caller, calls=n, timeout=args.hold + 120 + n // max(rate, 1),
+                           hold_ms=args.hold * 1000,
+                           extra=["-l", str(n), "-r", str(rate), "-rp", "1000"])
             stop.set()
             t.join()
 
@@ -142,7 +154,8 @@ def main():
         f"# KNTU PBX capacity report — container `{args.container}`",
         "",
         f"- Date: {dt.datetime.now().isoformat(timespec='seconds')}",
-        f"- PBX: {cfg.host}:{cfg.port}, caller {cfg.caller} → callee {cfg.callee}, hold {args.hold}s per call",
+        f"- PBX: {cfg.host}:{cfg.port}, caller {cfg.caller} → callee {cfg.callee}, hold {args.hold}s per call, "
+        f"calls started at up to {args.max_rate}/s",
         f"- Idle container: CPU {idle_cpu}% , memory {idle_mem} MB",
         f"- Highest step with all calls successful: **{max(stable) if stable else 'none'}** concurrent calls",
         "",

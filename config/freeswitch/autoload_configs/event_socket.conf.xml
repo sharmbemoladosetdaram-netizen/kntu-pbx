@@ -4,7 +4,10 @@
     <param name="listen-ip" value="::"/>
     <param name="listen-port" value="8021"/>
     <param name="password" value="ClueCon"/>
-    <!--<param name="apply-inbound-acl" value="loopback.auto"/>-->
+    <!-- Event Socket is reachable on every interface (host networking). Only local processes may connect:
+         loopback.auto is FreeSWITCH's default when the parameter is absent, set here explicitly so the
+         restriction does not depend on a default. Change the password before production use. -->
+    <param name="apply-inbound-acl" value="loopback.auto"/>
     <!--<param name="stop-on-bind-error" value="true"/>-->
   </settings>
 </configuration>

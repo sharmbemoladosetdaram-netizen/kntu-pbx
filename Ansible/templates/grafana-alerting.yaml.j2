@@ -1,0 +1,142 @@
+apiVersion: 1
+# KPBX-57: alert rules for the KNTU PBX. Grafana loads this file at start (provisioning), so the
+# rules and the contact point cannot be changed in the web UI; change the inventory variables and
+# run deploy_monitoring.yml instead:
+#   alert_webhook_url             where notifications are POSTed (see contactPoints below)
+#   alert_sip_errors_threshold    SIP errors within alert_sip_errors_window minutes that raise an alert
+#   alert_sip_errors_window       minutes
+# States (Normal / Pending / Alerting) are shown in Grafana: Alerting -> Alert rules.
+
+{%- set sip_error_pattern = 'SIP auth failure|Hangup .*\\[(NO_ROUTE_DESTINATION|CALL_REJECTED|USER_BUSY|NO_ANSWER|NO_USER_RESPONSE|USER_NOT_REGISTERED|UNALLOCATED_NUMBER|NORMAL_TEMPORARY_FAILURE|INCOMPATIBLE_DESTINATION|RECOVERY_ON_TIMER_EXPIRE|DESTINATION_OUT_OF_ORDER)\\]' %}
+
+contactPoints:
+  - orgId: 1
+    name: kntu-pbx-ops
+    receivers:
+      - uid: kntu-pbx-webhook
+        type: webhook
+        # Every notification is POSTed as JSON to this URL: point it at whatever should receive
+        # the alerts (chat webhook bridge, ticket system, ...). The default address only exists
+        # inside the PBX host and nothing listens on it until you do.
+        settings:
+          url: "{{ alert_webhook_url }}"
+          httpMethod: POST
+
+policies:
+  - orgId: 1
+    receiver: kntu-pbx-ops
+    group_by: ["alertname", "service"]
+    group_wait: 10s
+    group_interval: 1m
+    repeat_interval: 4h
+    routes: []
+
+groups:
+  - orgId: 1
+    name: kntu-pbx
+    folder: KNTU PBX
+    interval: 1m
+    rules:
+      # --- service stopped: FreeSWITCH does not answer fs_cli, or its metrics stopped arriving ---
+      - uid: kntu-pbx-service-down
+        title: KNTU PBX service is down
+        condition: C
+        for: 2m
+        noDataState: Alerting      # no kntu_pbx_up metric at all: metrics timer / node-exporter down
+        execErrState: Alerting
+        isPaused: false
+        annotations:
+          summary: "FreeSWITCH in kntu_pbx_core does not answer fs_cli (kntu_pbx_up < 1) for 2 minutes, or its metric is missing."
+          runbook: "ssh to the PBX: podman ps -f name=kntu_pbx_core; systemctl status kntu-pbx-core.service kntu-pbx-metrics.timer"
+        labels:
+          severity: critical
+          service: freeswitch
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: kntu-prometheus
+            model:
+              editorMode: code
+              expr: max(kntu_pbx_up)
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: [1]
+                    type: lt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+
+      # --- SIP errors increasing: failed authentications and failed calls in the FreeSWITCH log ---
+      - uid: kntu-pbx-sip-errors
+        title: KNTU PBX SIP errors increasing
+        condition: C
+        for: 1m
+        noDataState: OK             # no error line at all is the normal state
+        execErrState: Alerting
+        isPaused: false
+        annotations:
+          summary: "More than {{ alert_sip_errors_threshold }} SIP errors (failed authentications, failed calls) in {{ alert_sip_errors_window }} minutes."
+          runbook: "Grafana dashboard KNTU PBX Overview, panel 'SIP errors'; fail2ban-client status freeswitch-sip; sofia global siptrace on"
+        labels:
+          severity: warning
+          service: freeswitch
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: {{ (alert_sip_errors_window | int) * 60 }}
+              to: 0
+            datasourceUid: kntu-loki
+            model:
+              editorMode: code
+              expr: 'sum(count_over_time({job="freeswitch"} |~ `{{ sip_error_pattern }}` [{{ alert_sip_errors_window }}m]))'
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: [{{ alert_sip_errors_threshold }}]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold

@@ -6,7 +6,10 @@
     <param name="default-template" value="kntu"/>
     <!-- This is like the info app but after the call is hung up -->
     <!--<param name="debug" value="true"/>-->
-    <param name="rotate-on-hup" value="true"/>
+    <!-- KNTU PBX: false. The CDR files are archived by the backup job and must stay contiguous; with
+         "true" every SIGHUP (logrotate's postrotate for freeswitch.log re-opens that log) also renamed
+         Master.csv to Master.csv.<date> and started a new one. -->
+    <param name="rotate-on-hup" value="false"/>
     <!-- may be a b or ab -->
     <param name="legs" value="a"/>
 	<!-- Only log in Master.csv -->
@@ -14,8 +17,12 @@
   </settings>
   <templates>
     <!-- KNTU PBX CDR: one row per call.
-         Columns: start_stamp,answer_stamp,end_stamp,caller_id_number,caller_id_name,destination_number,context,duration,billsec,hangup_cause,uuid -->
-    <template name="kntu">"${start_stamp}","${answer_stamp}","${end_stamp}","${caller_id_number}","${caller_id_name}","${destination_number}","${context}","${duration}","${billsec}","${hangup_cause}","${uuid}"</template>
+         Columns: start_stamp,answer_stamp,end_stamp,caller_id_number,caller_id_name,dialed_number,context,duration,billsec,hangup_cause,uuid
+         dialed_number is the number the caller dialled. The stock ${destination_number} would show the internal
+         routing target after a transfer (VM_GATE_1002_on, KAMAN_CONF_...), because a transfer overwrites it;
+         sip_req_user keeps the dialled number. The "X == X" comparison is the fallback for channels without a
+         SIP request-uri (then destination_number is used). -->
+    <template name="kntu">"${start_stamp}","${answer_stamp}","${end_stamp}","${caller_id_number}","${caller_id_name}","${cond(${sip_req_user}X == X ? ${destination_number} : ${sip_req_user})}","${context}","${duration}","${billsec}","${hangup_cause}","${uuid}"</template>
     <template name="sql">INSERT INTO cdr VALUES ("${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}", "${accountcode}");</template>
     <template name="example">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}","${accountcode}","${read_codec}","${write_codec}"</template>
     <template name="snom">"${caller_id_name}","${caller_id_number}","${destination_number}","${context}","${start_stamp}","${answer_stamp}","${end_stamp}","${duration}","${billsec}","${hangup_cause}","${uuid}","${bleg_uuid}", "${accountcode}","${read_codec}","${write_codec}","${sip_user_agent}","${call_clientcode}","${sip_rtp_rxstat}","${sip_rtp_txstat}","${sofia_record_file}"</template>

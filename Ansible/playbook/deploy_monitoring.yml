@@ -13,27 +13,22 @@
     # Set grafana_admin_password in inventory / vault. If unset, a random one is generated
     # once and kept on the control machine in Ansible/credentials/ (git-ignored).
     grafana_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../credentials/grafana_admin_password length=20 chars=ascii_letters,digits') }}"
+    # KPBX-57 alert rules. Notifications are POSTed to the webhook URL as JSON (chat bridge, ticket
+    # system, ...); the default address only exists inside the PBX host and nothing listens on it
+    # until you point it at a real receiver. Set these in the inventory with the pbx_ prefix, or
+    # pass -e alert_webhook_url=... on the command line.
+    alert_webhook_url: "{{ pbx_alert_webhook_url | default('http://127.0.0.1:9099/kntu-pbx-alerts') }}"
+    alert_sip_errors_threshold: "{{ pbx_alert_sip_errors_threshold | default(20) }}"
+    alert_sip_errors_window: "{{ pbx_alert_sip_errors_window | default(5) }}"
 
   tasks:
-    - name: Ensure required packages are installed (RHEL/Rocky/CentOS)
-      ansible.builtin.dnf:
+    - name: Ensure required packages are installed
+      ansible.builtin.package:
         name:
           - podman
           - podman-compose
           - python3
         state: present
-      when: ansible_facts["os_family"] == "RedHat"
-
-    - name: Ensure required packages are installed (Debian/Ubuntu)
-      ansible.builtin.apt:
-        name:
-          - podman
-          - podman-compose
-          - python3
-        state: present
-        update_cache: true
-        cache_valid_time: 3600
-      when: ansible_facts["os_family"] == "Debian"
 
     - name: Ensure monitoring and metrics directories exist
       ansible.builtin.file:
@@ -76,17 +71,11 @@
         daemon_reload: "{{ metrics_units.changed }}"
 
     # --- Monitoring containers ---
-    - name: Check if previous monitoring compose file exists
-      ansible.builtin.stat:
-        path: "{{ monitoring_dir }}/podman-compose.yml"
-      register: old_monitoring
-
-    - name: Tear down existing monitoring stack
-      ansible.builtin.command:
-        cmd: podman-compose down
-        chdir: "{{ monitoring_dir }}"
-      when: old_monitoring.stat.exists
-      changed_when: true
+    - name: Is a monitoring container running?
+      ansible.builtin.command: podman ps -q --filter name=^kntu_mon_grafana$
+      register: monitoring_running
+      changed_when: false
+      check_mode: false
 
     - name: Copy monitoring stack configuration
       ansible.builtin.copy:
@@ -96,6 +85,7 @@
         group: root
         directory_mode: "0755"
         mode: "0644"
+      register: monitoring_files
 
     - name: Deploy Grafana environment (admin credentials)
       ansible.builtin.template:
@@ -104,13 +94,67 @@
         owner: root
         group: root
         mode: "0600"
+      register: grafana_env
       no_log: true
 
-    - name: Start monitoring stack
-      ansible.builtin.command:
-        cmd: podman-compose up -d
-        chdir: "{{ monitoring_dir }}"
-      changed_when: true
+    # KPBX-57: alert rules "service down" and "SIP errors increasing", contact point and policy
+    - name: Deploy Grafana alert rules (provisioning)
+      ansible.builtin.template:
+        src: ../templates/grafana-alerting.yaml.j2
+        dest: "{{ monitoring_dir }}/grafana/provisioning/alerting/alerting.yaml"
+        owner: root
+        group: root
+        mode: "0644"
+      register: alerting
+
+    # Grafana reads its provisioning files and the containers read their configuration only when
+    # they start, so the stack is recreated when one of these files changed - and left alone
+    # otherwise (nothing is restarted on an unchanged run).
+    - name: Recreate the monitoring stack when its configuration changed
+      when: monitoring_files.changed or grafana_env.changed or alerting.changed
+      block:
+        - name: Tear down the monitoring stack
+          ansible.builtin.command:
+            cmd: podman-compose down
+            chdir: "{{ monitoring_dir }}"
+          when: monitoring_running.stdout | trim != ''
+          changed_when: true
+
+        - name: Create the monitoring stack
+          ansible.builtin.command:
+            cmd: podman-compose up -d
+            chdir: "{{ monitoring_dir }}"
+          changed_when: true
+
+    - name: Install the systemd unit of the monitoring stack
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/systemd/kntu-pbx-monitoring.service"
+        dest: /etc/systemd/system/kntu-pbx-monitoring.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: monitoring_unit
+
+    # podman has no daemon: without this unit the monitoring stack stayed down after a reboot.
+    - name: Enable the unit (starts the stack when it is not running)
+      ansible.builtin.systemd:
+        name: kntu-pbx-monitoring
+        state: started
+        enabled: true
+        daemon_reload: "{{ monitoring_unit.changed | default(false) }}"
+      when: not ansible_check_mode     # the unit file does not exist in check mode
+
+    - name: Is the monitoring stack running?
+      ansible.builtin.command: podman ps -q --filter name=^kntu_mon_grafana$
+      register: monitoring_running_after
+      changed_when: false
+      check_mode: false
+
+    - name: Start the stack when it is not running
+      ansible.builtin.systemd:
+        name: kntu-pbx-monitoring
+        state: restarted
+      when: not ansible_check_mode and monitoring_running_after.stdout | trim == ''
 
     # --- Verification (acceptance criteria of KPBX-46 / KPBX-47) ---
     - name: Wait for Loki to become ready
@@ -158,9 +202,46 @@
         return_content: true
       register: grafana_ds
       no_log: true
-      failed_when: >-
-        grafana_ds.status != 200 or
-        (grafana_ds.json | map(attribute='type') | list | intersect(['loki', 'prometheus']) | length) != 2
+      changed_when: false
+      failed_when: false
+
+    # grafana_admin_password only takes effect when Grafana starts with an empty database. If it was
+    # changed in the web UI afterwards, this check cannot log in any more: fail with a message that says so.
+    - name: Fail with a clear message when the Grafana check did not pass
+      ansible.builtin.fail:
+        msg: >-
+          {{ ('Grafana rejected the admin password (' ~ grafana_ds.status ~ '). The password from the inventory or
+              Ansible/credentials/grafana_admin_password only applies when Grafana starts with an empty database; '
+              ~ 'if it was changed in the web UI, put the current password into that file or pass '
+              ~ '-e grafana_admin_password=... . The dashboard itself is reachable in the browser.') if grafana_ds.status in [401, 403]
+             else ('Grafana did not return both data sources (HTTP ' ~ (grafana_ds.status | default('?')) ~ '): '
+                   ~ ((grafana_ds.json | default({})) | tojson)[:300]) }}
+      when: >-
+        grafana_ds.status | default(0) != 200 or
+        (grafana_ds.json | default([]) | map(attribute='type') | list | intersect(['loki', 'prometheus']) | length) != 2
+
+    # --- KPBX-57: the alert rules must be provisioned ---
+    - name: Read the provisioned alert rules
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ grafana_port }}/api/v1/provisioning/alert-rules"
+        url_username: "{{ grafana_admin_user }}"
+        url_password: "{{ grafana_admin_password }}"
+        force_basic_auth: true
+        return_content: true
+      register: alert_rules
+      no_log: true
+      changed_when: false
+      failed_when: false
+
+    - name: Fail when the alert rules are not provisioned
+      ansible.builtin.fail:
+        msg: >-
+          Expected the alert rules 'KNTU PBX service is down' and 'KNTU PBX SIP errors increasing'
+          in Grafana (HTTP {{ alert_rules.status | default('?') }}), found: {{ (alert_rules.json | default([])) | selectattr('title', 'defined') | map(attribute='title') | list | join(', ') | default('nothing', true) }}
+      when: >-
+        alert_rules.status | default(0) != 200 or
+        (alert_rules.json | default([]) | selectattr('title', 'defined') | map(attribute='title') | list
+         | intersect(['KNTU PBX service is down', 'KNTU PBX SIP errors increasing'])) | length != 2
 
     - name: Show monitoring endpoints
       ansible.builtin.debug:
@@ -168,3 +249,4 @@
           - "Grafana: http://{{ ansible_host }}:{{ grafana_port }}  (dashboard: KNTU PBX / KNTU PBX · Overview)"
           - "Grafana admin password (if generated): Ansible/credentials/grafana_admin_password on the control machine"
           - "Loki 127.0.0.1:3100 and Prometheus 127.0.0.1:9090 listen on localhost only"
+          - "Alert rules: KNTU PBX service is down, KNTU PBX SIP errors increasing (Alerting -> Alert rules); notifications go to {{ alert_webhook_url }}"

@@ -81,7 +81,10 @@
     <param name="watchdog-step-timeout" value="30000"/>
     <param name="watchdog-event-timeout" value="30000"/>
 
-    <param name="log-auth-failures" value="false"/>
+    <!-- Log failed REGISTER/INVITE authentication ("SIP auth failure (...) on sofia profile ... from ip <ip>")
+         at WARNING level. Fail2Ban (infrastructure.yml, jail freeswitch-sip) and the Grafana "SIP errors" panel
+         match these lines; with the stock "false" a wrong password is answered with 403 and leaves no trace. -->
+    <param name="log-auth-failures" value="true"/>
     <param name="forward-unsolicited-mwi-notify" value="false"/>
 
     <param name="context" value="public"/>
@@ -299,9 +302,11 @@
     <param name="ext-rtp-ip" value="{{ fs_internal_ip | default(ansible_host) }}"/>
     <param name="ext-sip-ip" value="{{ fs_internal_ip | default(ansible_host) }}"/>
 
-    <!-- rtp inactivity timeout -->
-    <param name="rtp-timeout-sec" value="300"/>
-    <param name="rtp-hold-timeout-sec" value="1800"/>
+    <!-- rtp inactivity timeout: FreeSWITCH 1.10 no longer reads the profile parameters
+         rtp-timeout-sec / rtp-hold-timeout-sec (it only logged "deprecated" warnings on every start).
+         Timeouts are channel variables with the same defaults the stock profile used:
+           <action application="export" data="media_timeout=300"/>  (RTP must flow)
+           <action application="export" data="media_hold_timeout=1800"/>  (allowed on hold) -->
     <!-- VAD choose one (out is a good choice); -->
     <!-- <param name="vad" value="in"/> -->
     <!-- <param name="vad" value="out"/> -->

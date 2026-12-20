@@ -82,14 +82,21 @@
   <recv response="180" optional="true"/>
   <recv response="183" optional="true"/>
   <recv response="180" optional="true"/>
-  <recv response="200" rtd="true"/>
+  <recv response="200" rtd="true">
+    <action>
+      <!-- Keep the To-tag of the 200 OK. FreeSWITCH retransmits the 407 challenge for ~32 s and SIPp
+           applies those late responses to the call, which overwrites ;[$dialog_to_tag] and makes the
+           BYE fail with "481 Call Does Not Exist". -->
+      <ereg regexp="tag=[^;>\s]+" search_in="hdr" header="To:" assign_to="dialog_to_tag"/>
+    </action>
+  </recv>
 
   <send>
     <![CDATA[
       ACK sip:[dest]@[remote_ip] SIP/2.0
       Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
       From: <sip:[caller]@[remote_ip]>;tag=[pid]SIPpTag00[call_number]
-      To: <sip:[dest]@[remote_ip]>[peer_tag_param]
+      To: <sip:[dest]@[remote_ip]>;[$dialog_to_tag]
       Call-ID: [call_id]
       CSeq: 2 ACK
       Max-Forwards: 70
@@ -98,14 +105,14 @@
     ]]>
   </send>
 
-  <pause milliseconds="[hold]"/>
+  <pause/>   <!-- the length is the -d value of the command line -->
 
   <send retrans="500">
     <![CDATA[
       BYE sip:[dest]@[remote_ip] SIP/2.0
       Via: SIP/2.0/[transport] [local_ip]:[local_port];branch=[branch]
       From: <sip:[caller]@[remote_ip]>;tag=[pid]SIPpTag00[call_number]
-      To: <sip:[dest]@[remote_ip]>[peer_tag_param]
+      To: <sip:[dest]@[remote_ip]>;[$dialog_to_tag]
       Call-ID: [call_id]
       CSeq: 3 BYE
       Max-Forwards: 70

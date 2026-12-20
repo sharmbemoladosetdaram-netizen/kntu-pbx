@@ -41,9 +41,11 @@
     <load module="mod_rtc"/>
     <!-- <load module="mod_rtmp"/>   -->
     <load module="mod_verto"/>
+    <!-- KNTU PBX: mod_signalwire is not used. Loaded, it polls the SignalWire cloud every few minutes and
+         logs "[ERR] Curl Result 28 ... Connection timed out" each time the host has no route to it. -->
+    <!-- <load module="mod_signalwire"/> -->
 
     <!-- Applications -->
-    <load module="mod_signalwire"/>
     <load module="mod_commands"/>
     <load module="mod_conference"/>
     <!-- <load module="mod_curl"/> -->

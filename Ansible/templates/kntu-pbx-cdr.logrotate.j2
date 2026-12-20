@@ -1,0 +1,25 @@
+# KPBX-58: retention of the call detail records written by mod_cdr_csv (KPBX-45).
+# Deployed by Ansible/playbook/deploy_pbx.yml; the number of days is the inventory variable
+# cdr_retention_days (default {{ cdr_retention_days | default(180) }}).
+#
+# Every day Master.csv (and the per-extension files) are renamed to <name>.csv-<date>,
+# compressed the day after and deleted after {{ cdr_retention_days | default(180) }} days; nothing
+# younger is removed.  mod_cdr_csv keeps its files open, so renaming alone is not enough (the next
+# record would go into the renamed file): the postrotate hook makes it close and re-open the files
+# by name, which starts a new, empty Master.csv.  With "rotate-on-hup=false" in cdr_csv.conf.xml
+# that command renames nothing itself, and FreeSWITCH never rotates these files on its own.
+/var/log/freeswitch/cdr-csv/*.csv {
+    daily
+    rotate {{ cdr_retention_days | default(180) }}
+    dateext
+    dateformat -%Y%m%d-%H%M%S
+    missingok
+    notifempty
+    compress
+    delaycompress
+    nocreate
+    sharedscripts
+    postrotate
+        podman exec {{ freeswitch_container | default('kntu_pbx_core') }} fs_cli -x 'cdr_csv rotate' >/dev/null 2>&1 || true
+    endscript
+}

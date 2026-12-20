@@ -1,0 +1,5 @@
+<extension name="adhoc_conf_join">
+  <condition field="destination_number" expression="^conf_(\d+)$">
+    <action application="conference" data="conf_$1@default"/>
+  </condition>
+</extension>

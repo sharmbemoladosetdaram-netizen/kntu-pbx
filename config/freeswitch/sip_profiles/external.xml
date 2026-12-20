@@ -66,8 +66,9 @@
     <param name="sip-ip" value="$${local_ip_v4}"/>
     <param name="ext-rtp-ip" value="$${external_rtp_ip}"/>
     <param name="ext-sip-ip" value="$${external_sip_ip}"/>
-    <param name="rtp-timeout-sec" value="300"/>
-    <param name="rtp-hold-timeout-sec" value="1800"/>
+    <!-- rtp inactivity timeout: FreeSWITCH 1.10 no longer reads the profile parameters
+         rtp-timeout-sec / rtp-hold-timeout-sec (it only logged "deprecated" warnings on every start);
+         use the channel variables media_timeout (300) and media_hold_timeout (1800) instead. -->
     <!--<param name="enable-3pcc" value="true"/>-->
 
     <!-- TLS: disabled by default, set to "true" to enable -->

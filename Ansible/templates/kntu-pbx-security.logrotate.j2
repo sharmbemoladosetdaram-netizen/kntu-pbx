@@ -7,10 +7,16 @@
     delaycompress
     sharedscripts
     postrotate
+        # 1) Fail2Ban: reopen its own log and keep tailing the (new) FreeSWITCH log
         if [ -f /run/fail2ban/fail2ban.pid ]; then
             /usr/bin/fail2ban-client flushlogs >/dev/null 2>&1 || true
         elif [ -f /var/run/fail2ban/fail2ban.pid ]; then
             /usr/bin/fail2ban-client flushlogs >/dev/null 2>&1 || true
         fi
+        # 2) FreeSWITCH keeps writing to the renamed file until it re-opens the log. logfile.conf.xml has
+        #    rotate-on-hup=false, so SIGHUP makes it close and re-open freeswitch.log. The signal must go to
+        #    the freeswitch process itself: PID 1 of the container is the image's /bin/sh entrypoint, which
+        #    ignores SIGHUP, so "podman kill -s HUP" would never reach FreeSWITCH.
+        podman exec {{ freeswitch_container | default('kntu_pbx_core') }} sh -c 'kill -HUP $(pidof freeswitch)' >/dev/null 2>&1 || true
     endscript
 }

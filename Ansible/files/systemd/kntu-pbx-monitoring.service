@@ -1,0 +1,21 @@
+[Unit]
+Description=KNTU PBX monitoring - Grafana Alloy, Loki, Prometheus, node-exporter, Grafana
+Documentation=file:/opt/kntu-pbx-monitoring/podman-compose.yml
+Wants=network-online.target
+After=network-online.target kntu-pbx-core.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/kntu-pbx-monitoring
+# Alloy tails the FreeSWITCH log: start after the PBX stack (ordering only, the monitoring
+# stack also starts when the PBX unit failed).
+ExecStart=/usr/bin/env podman-compose up -d
+ExecStop=/usr/bin/env podman-compose down
+TimeoutStartSec=300
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

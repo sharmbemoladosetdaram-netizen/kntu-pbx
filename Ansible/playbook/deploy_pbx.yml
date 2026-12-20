@@ -3,9 +3,15 @@
   hosts: pbx_servers
   become: true
 
+  vars:
+    pbx_dir: /opt/kntu-pbx-core
+    pbx_container: kntu_pbx_core
+    pbx_backup_dir: "{{ backup_dir | default('/var/backups/kntu-pbx') }}"
+    redeployed: false          # set to true below when the configuration / container was replaced
+
   tasks:
-    - name: Ensure required packages are installed (RHEL/Rocky/CentOS)
-      ansible.builtin.dnf:
+    - name: Ensure required packages are installed
+      ansible.builtin.package:
         name:
           - podman
           - podman-compose
@@ -15,79 +21,171 @@
 
     - name: Create PBX core directory
       ansible.builtin.file:
-        path: "/opt/kntu-pbx-core"
+        path: "{{ pbx_dir }}"
         state: directory
         mode: '0755'
 
-    - name: Check if previous podman-compose.yml exists
-      ansible.builtin.stat:
-        path: "/opt/kntu-pbx-core/podman-compose.yml"
-      register: old_compose
-
-    - name: Tear down existing PBX container if running
-      ansible.builtin.command:
-        cmd: podman-compose down
-        chdir: "/opt/kntu-pbx-core"
-      when: old_compose.stat.exists
-      register: teardown_result
-      changed_when: "'Removing' in teardown_result.stdout or 'Stopping' in teardown_result.stdout"
-
-    - name: Compress FreeSWITCH configuration locally (on your Ubuntu machine)
-      ansible.builtin.command:
-        cmd: tar -czf /tmp/freeswitch_config.tar.gz -C "{{ playbook_dir }}/../../config" freeswitch
+    # The configuration is shipped as an archive built on the control machine. The archive gets a
+    # unique name, so two deploys running at the same time cannot overwrite each other's archive.
+    - name: Compress FreeSWITCH configuration on the control machine
+      ansible.builtin.shell: |
+        set -e
+        archive="$(mktemp /tmp/kntu-pbx-freeswitch_config.XXXXXX)"
+        tar -czf "$archive" -C "{{ playbook_dir }}/../../config" freeswitch
+        echo "$archive"
       delegate_to: localhost
       run_once: true
       become: false
+      register: local_archive
+      changed_when: false        # a temporary file that is removed again at the end
+      check_mode: false          # the archive is also what tells what would change
 
-    - name: Clear stale config files removed from local config before extraction
+    - name: Remember the archive path
+      ansible.builtin.set_fact:
+        config_archive: "{{ local_archive.stdout | trim }}"
+
+    # --- stage the new configuration next to the deployed one and compare (KPBX-43: idempotent) ---
+    - name: Start with an empty staging directory
       ansible.builtin.file:
-        path: "/opt/kntu-pbx-core/freeswitch"
-        state: absent
+        path: "{{ pbx_dir }}/.staging"
+        state: "{{ 'directory' if ansible_check_mode else 'absent' }}"
 
-    - name: Send and extract FreeSWITCH configuration to remote server
-      ansible.builtin.unarchive:
-        src: "/tmp/freeswitch_config.tar.gz"
-        dest: "/opt/kntu-pbx-core/"
-        owner: root
-        group: root
-
-    - name: Deploy FreeSWITCH internal SIP profile with inventory IP
-      ansible.builtin.template:
-        src: ../templates/internal.xml.j2
-        dest: /opt/kntu-pbx-core/freeswitch/sip_profiles/internal.xml
-        mode: "0664"
-
-    - name: Ensure FreeSWITCH log/CDR directory exists on the host (bind-mounted into the container)
+    - name: Create the staging directory
       ansible.builtin.file:
-        path: /var/log/freeswitch
+        path: "{{ pbx_dir }}/.staging"
         state: directory
         owner: root
         group: root
         mode: "0755"
+      check_mode: false          # unarchive needs the directory (also in check mode)
+      changed_when: false        # bookkeeping: the directory is removed again at the end
 
-    - name: Copy podman-compose.yml to remote server
+    - name: Unpack the new configuration into the staging directory
+      ansible.builtin.unarchive:
+        src: "{{ config_archive }}"
+        dest: "{{ pbx_dir }}/.staging/"
+        owner: root
+        group: root
+      changed_when: false          # bookkeeping: the compare task below reports the real difference
+
+    - name: Render the internal SIP profile into the staging directory
+      ansible.builtin.template:
+        src: ../templates/internal.xml.j2
+        dest: "{{ pbx_dir }}/.staging/freeswitch/sip_profiles/internal.xml"
+        owner: root
+        group: root
+        mode: "0664"
+      changed_when: false          # bookkeeping: part of the staged tree
+
+    - name: Compare the staged configuration with the deployed one
+      # "same": nothing differs -> the container is left alone (no dropped calls, changed=0).
+      # "changed": a file differs or the deployed tree has a file that is no longer shipped.
+      # freeswitch.xml.fsxml and tls/ are written by FreeSWITCH itself and are not compared.
+      ansible.builtin.shell: |
+        live="{{ pbx_dir }}/freeswitch" stage="{{ pbx_dir }}/.staging/freeswitch"
+        [ -d "$live" ] || { echo absent; exit 0; }
+        if diff -rq -x freeswitch.xml.fsxml -x tls "$live" "$stage" >/dev/null 2>&1; then echo same; else echo changed; fi
+      register: config_compare
+      changed_when: false
+      check_mode: false
+
+    - name: Install podman-compose.yml
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../files/podman-compose.yml"
-        dest: "/opt/kntu-pbx-core/podman-compose.yml"
+        dest: "{{ pbx_dir }}/podman-compose.yml"
         owner: root
         group: root
         mode: '0644'
+      register: compose_file
 
-    - name: Pull and start new PBX core container
-      ansible.builtin.command:
-        cmd: podman-compose up -d
-        chdir: "/opt/kntu-pbx-core"
-      register: compose_output
-      changed_when: "'Starting' in compose_output.stdout or 'Pulling' in compose_output.stdout"
+    - name: Does the PBX container exist?
+      ansible.builtin.command: podman container exists {{ pbx_container }}
+      register: container_exists
+      failed_when: false
+      changed_when: false
+      check_mode: false
+
+    - name: Apply the configuration (recreates the PBX container - active calls are dropped)
+      when: config_compare.stdout | trim != 'same' or compose_file.changed | default(false)
+      block:
+        - name: Note that the PBX was redeployed
+          ansible.builtin.set_fact:
+            redeployed: true
+
+        - name: Tear down the running PBX container
+          ansible.builtin.command: podman-compose down
+          args:
+            chdir: "{{ pbx_dir }}"
+          when: container_exists.rc == 0
+          changed_when: true
+
+        - name: Remove the deployed configuration (this also removes files deleted from the repository)
+          ansible.builtin.file:
+            path: "{{ pbx_dir }}/freeswitch"
+            state: absent
+
+        - name: Move the staged configuration in place
+          ansible.builtin.command: mv "{{ pbx_dir }}/.staging/freeswitch" "{{ pbx_dir }}/freeswitch"
+
+        - name: Start the PBX container
+          ansible.builtin.command: podman-compose up -d
+          args:
+            chdir: "{{ pbx_dir }}"
+          changed_when: true
+
+    - name: Remove the staging directory
+      ansible.builtin.file:
+        path: "{{ pbx_dir }}/.staging"
+        state: absent
+      changed_when: false
+
+    # --- start on boot: podman has no daemon, so a systemd unit brings the stack back after a reboot ---
+    - name: Install the systemd unit of the PBX stack
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/systemd/kntu-pbx-core.service"
+        dest: /etc/systemd/system/kntu-pbx-core.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: core_unit
+
+    - name: Enable the unit (starts the stack when it is not running)
+      ansible.builtin.systemd:
+        name: kntu-pbx-core
+        state: started
+        enabled: true
+        daemon_reload: "{{ core_unit.changed | default(false) }}"
+      when: not ansible_check_mode     # the unit file does not exist in check mode
+
+    - name: Is the PBX container running?
+      ansible.builtin.command: podman ps -q --filter name=^{{ pbx_container }}$
+      register: container_running
+      changed_when: false
+      check_mode: false
+
+    - name: Start the stack when the container is not running
+      ansible.builtin.systemd:
+        name: kntu-pbx-core
+        state: restarted
+      when: container_running.stdout | trim == ''
+
+    - name: Wait until FreeSWITCH answers
+      ansible.builtin.command: podman exec {{ pbx_container }} fs_cli -x status
+      register: fs_status
+      until: fs_status.rc == 0 and 'UP' in fs_status.stdout
+      retries: 30
+      delay: 2
+      changed_when: false
+      check_mode: false          # read-only
 
     - name: Check PBX core container status
-      ansible.builtin.command: podman ps -f name=kntu_pbx_core
+      ansible.builtin.command: podman ps -f name={{ pbx_container }}
       register: container_status
       changed_when: false
 
     - name: Display PBX core container status
       ansible.builtin.debug:
-        var: container_status.stdout_lines
+        msg: "{{ container_status.stdout_lines }}"
 
     ##### deploy pbx manager powershell module and profile for root user
     - name: Ensure PowerShell profile and module directories exist for root
@@ -101,12 +199,13 @@
         - /root/.config/powershell
         - /root/.local/share/powershell/Modules/KntuPbxManager
 
-    - name: Deploy KntuPbxManager PowerShell module
+    - name: Deploy KntuPbxManager PowerShell module (with its Pester tests, KPBX-59)
       ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../files/KntuPbxManager/KntuPbxManager.psm1"
-        dest: /root/.local/share/powershell/Modules/KntuPbxManager/KntuPbxManager.psm1
+        src: "{{ playbook_dir }}/../files/KntuPbxManager/"
+        dest: /root/.local/share/powershell/Modules/KntuPbxManager/
         owner: root
         group: root
+        directory_mode: "0755"
         mode: "0644"
         force: true
 
@@ -127,6 +226,7 @@
         insertbefore: '^# --- 2\. Remove dangerous built-in commands ---'
 
     ##### KPBX-50: daily backup of /etc/freeswitch config and CDRs, with restore test
+    ##### KPBX-58: retention of the CDRs (cdr_retention_days); logs: security_log_rotate_days in infrastructure.yml
     - name: Deploy backup and restore scripts
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../files/backup/{{ item }}"
@@ -145,10 +245,13 @@
         group: root
         mode: "0644"
         content: |
-          KNTU_BACKUP_CONFIG_DIR=/opt/kntu-pbx-core/freeswitch
+          KNTU_BACKUP_CONFIG_DIR={{ pbx_dir }}/freeswitch
           KNTU_BACKUP_CDR_DIR=/var/log/freeswitch/cdr-csv
-          KNTU_BACKUP_DIR={{ backup_dir | default('/var/backups/kntu-pbx') }}
+          KNTU_BACKUP_DIR={{ pbx_backup_dir }}
           KNTU_BACKUP_KEEP={{ backup_keep | default(14) }}
+          # KPBX-58: CDR files older than this many days are deleted by the daily backup run
+          KNTU_CDR_RETENTION_DAYS={{ cdr_retention_days | default(180) }}
+      register: backup_settings
 
     - name: Deploy backup systemd units
       ansible.builtin.copy:
@@ -169,10 +272,39 @@
         enabled: true
         daemon_reload: "{{ backup_units.changed }}"
 
-    - name: Run a backup now
+    - name: Deploy logrotate policy for the CDR files (KPBX-58)
+      ansible.builtin.template:
+        src: ../templates/kntu-pbx-cdr.logrotate.j2
+        dest: /etc/logrotate.d/kntu-pbx-cdr
+        owner: root
+        group: root
+        mode: "0644"
+      register: cdr_logrotate
+
+    - name: Check the CDR logrotate policy
+      ansible.builtin.command: logrotate -d /etc/logrotate.d/kntu-pbx-cdr
+      register: cdr_logrotate_check
+      changed_when: false
+      failed_when: cdr_logrotate_check.rc != 0 or 'error' in (cdr_logrotate_check.stdout + cdr_logrotate_check.stderr) | lower
+      check_mode: false
+      when: not ansible_check_mode      # in check mode the file is not written
+
+    - name: Look for the newest backup
+      ansible.builtin.stat:
+        path: "{{ pbx_backup_dir }}/latest.tar.gz"
+        follow: true
+      register: newest_backup
+      check_mode: false
+
+    # A backup after every deploy used to add an archive on each run. Now it runs when the deploy
+    # changed something, or when the newest backup is older than a day.
+    - name: Run a backup now (after a change, or when the newest backup is older than a day)
       ansible.builtin.systemd:
         name: kntu-pbx-backup.service
         state: started
+      when: >
+        redeployed or backup_settings.changed or not newest_backup.stat.exists or
+        (ansible_date_time.epoch | int - newest_backup.stat.mtime | int) > 86400
       changed_when: true
 
     - name: Test restore of the latest backup (extract + check, no changes)
@@ -182,4 +314,14 @@
 
     - name: Display backup restore test
       ansible.builtin.debug:
-        var: restore_check.stdout_lines
+        msg: "{{ restore_check.stdout_lines }}"
+
+    - name: Remove the archive on the control machine
+      ansible.builtin.file:
+        path: "{{ config_archive }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      run_once: true
+      check_mode: false
+      changed_when: false

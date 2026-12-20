@@ -43,7 +43,18 @@ mkdir -p "$(dirname "$CONFIG_DIR")"
 cp -a "$work/freeswitch" "$CONFIG_DIR"
 if [ -d "$work/cdr-csv" ]; then
     mkdir -p "$CDR_DIR"
-    cp -a "$work/cdr-csv/." "$CDR_DIR/"
+    # Merge the CDRs of the archive into the live files, never overwrite them: the live files usually
+    # contain calls that were written after the backup was taken. A CDR row is unique (it carries the
+    # call uuid), so every row of the archived file that the live file does not have is appended.
+    for f in "$work"/cdr-csv/*.csv; do
+        [ -f "$f" ] || continue
+        dest="$CDR_DIR/$(basename "$f")"
+        if [ -f "$dest" ]; then
+            grep -Fxv -f "$dest" "$f" >> "$dest" || true
+        else
+            cp -p "$f" "$dest"
+        fi
+    done
 fi
 
 if [ -f "$COMPOSE_DIR/podman-compose.yml" ]; then
