@@ -1,5 +1,7 @@
 # KNTU PBX — Verification report
 
+> This is the report of 20 December 2026. Several calls, hold, e-mail alerts and the results of 29 December 2026 are in [`AUDIT_REPORT.md`](AUDIT_REPORT.md).
+
 **Date:** 2026-12-20
 **Target:** PBX server `192.168.21.52` (Rocky Linux 9.7), container `kntu_pbx_core`, FreeSWITCH 1.11.3
 **Subject:** acceptance criteria of `backlog_3.tex` (Sprint 3) and `backlog_4.tex` (Sprint 4), tested on the server

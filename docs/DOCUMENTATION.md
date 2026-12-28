@@ -81,7 +81,8 @@ flowchart TB
     PH["SIP phones / softphones<br/>(users 1000–1019)"] -- "SIP :5060<br/>RTP :16384-32768" --> FS
     WEB["WebRTC clients"] -- "WS :5066 / WSS :7443<br/>Verto :8081/:8082" --> FS
     TRK["SIP trunk / carrier"] -- "SIP :5080" --> FS
-    ADM["Admin (fs_cli)"] -- "podman exec / ESL :8021" --> FS
+    ADM["Admin (fs_cli)"] -- "podman exec" --> FS
+    CALLS["kntu-pbx-calls<br/>call states, hold / resume"] -- "ESL 127.0.0.1:8021" --> FS
 ```
 
 ### 2.2 Why host networking
@@ -132,10 +133,11 @@ kntu-pbx/
 │   ├── files/metrics/                 # PBX metrics collector + systemd timer (§15.1)
 │   ├── files/backup/                  # backup / restore scripts + systemd timer (§15.4)
 │   ├── templates/                     # SIP profile, Fail2Ban, logrotate, rate limit, alert rules
-│   ├── inventory/
-│   │   ├── infrastructure.yml         # host + user placeholders
-│   │   └── pbx.yml                    # host, user, passwords placeholders + (unused) vars
+│   ├── files/callcontrol/             # kntu-pbx-calls (§8.6)
+│   ├── files/alerting/                # kntu-pbx-alertctl (§15.7)
+│   ├── inventory/                     # development/, staging/, production/, single-host files (§5.1)
 │   └── playbook/
+│       ├── roles/                     # kntu_defaults, kntu_calls, kntu_alertd
 │       ├── site.yml                   # all three playbooks in one run
 │       ├── infrastructure.yml         # install Podman stack (Debian + RHEL), Fail2Ban, logrotate, rate limit
 │       ├── deploy_pbx.yml             # ship config, recreate the container only on change, backups
@@ -147,6 +149,7 @@ kntu-pbx/
     ├── autoload_configs/              # one file per module (*.conf.xml)
     ├── sip_profiles/                  # internal.xml (rendered from Ansible/templates), external.xml (+ ipv6 variants)
     ├── directory/                     # user directory (default domain): 1000–1019
+    ├── kntu_hold/                     # hold announcement; hold_audio.xml is rendered by Ansible
     ├── scripts/                       # seq_contacts.lua, conf_entry.lua, merge_to_conf.lua
     ├── sounds/                        # complete 8 kHz Callie set + fa/conf (Persian conference prompts)
     ├── dialplan/
@@ -195,55 +198,24 @@ kntu-pbx/
 
 ### 5.1 Inventory
 
-Both inventory files define one group, `pbx_servers`, with one host, `server1`.
-
-`Ansible/inventory/pbx.yml` (as committed):
-
-```yaml
-all:
-  children:
-    pbx_servers:
-      hosts:
-        server1:
-          ansible_host: {{ ansible_host }} # sample 217.60.5.27
-          ansible_user: {{ ansible_user }} # sample root
-          ansible_password: {{ ansible_password }}
-          ansible_become_pass: {{ ansible_become_pass }}
-      vars:
-        project_dir: "/opt/kntu-pbx"
-        freeswitch_version: "1.10.11"
-        pwsh_version: "7.4.2"
-```
-
-> ⚠️ The `{{ … }}` values are **placeholders for a human to fill in**. Ansible does not render Jinja in inventory files. As committed, the files are not even valid YAML, because an unquoted `{` starts a YAML flow mapping. Replace them before running anything.
-
-A good filled-in inventory keeps secrets out of Git:
-
-```yaml
-# Ansible/inventory/pbx.yml
-all:
-  children:
-    pbx_servers:
-      hosts:
-        server1:
-          ansible_host: 203.0.113.10
-          ansible_user: deploy
-          ansible_become_pass: "{{ vault_become_pass }}"
-```
+One directory per environment: `Ansible/inventory/development`, `staging` and `production`, each with `hosts.yml` (group `pbx_servers`) and `group_vars/pbx_servers/main.yml`. Secrets go into `group_vars/pbx_servers/vault.yml`:
 
 ```bash
-# Ansible/inventory/group_vars/pbx_servers/secrets.yml  (git-ignored by name)
-ansible-vault create Ansible/inventory/group_vars/pbx_servers/secrets.yml
+cd Ansible/inventory/production/group_vars/pbx_servers
+cp vault.yml.example vault.yml          # fill in, then:
+ansible-vault encrypt vault.yml         # git ignores vault.yml; add an encrypted one with git add -f
 ```
 
-`infrastructure.yml` is the same inventory without the password lines. Either file works with either playbook, because both target `hosts: pbx_servers`.
+The older files `pbx.yml` and `infrastructure.yml` still work for a single host: `-e pbx_host=192.0.2.10 -e pbx_user=root`.
 
-The variables `project_dir`, `freeswitch_version` and `pwsh_version` are **not used by any playbook**. The deploy path is hard-coded to `/opt/kntu-pbx-core`, and the image tag is `latest`.
+**Precedence.** All settings with their defaults are in the role `kntu_defaults` (`Ansible/playbook/roles/kntu_defaults/defaults/main.yml`). Role defaults are the weakest source, so the inventory, the vault and `-e` win. The role also validates the settings before a playbook changes anything.
+
+**Generated secrets.** `esl_password`, `grafana_admin_password` and `alert_email_token` are generated on first use and kept in `Ansible/credentials/` on the control machine (git-ignored). The files are shared by all environments; set the values in each `vault.yml` to separate them.
 
 ### 5.2 Playbook: `infrastructure.yml`: prepare the server
 
 ```bash
-ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/infrastructure.yml
+ansible-playbook -i Ansible/inventory/staging Ansible/playbook/infrastructure.yml
 ```
 
 | # | Task | Details |
@@ -269,18 +241,20 @@ On RHEL 8/9, `podman-compose` comes from **EPEL**. Enable it first (`dnf install
 ### 5.3 Playbook: `deploy_pbx.yml`: ship config and (re)start
 
 ```bash
-ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/deploy_pbx.yml
+ansible-playbook -i Ansible/inventory/staging Ansible/playbook/deploy_pbx.yml
 ```
 
 | # | Task | Details |
 |---|------|---------|
 | 1 | Ensure packages | `ansible.builtin.package`: `podman`, `podman-compose`, `tar`, `gzip` (apt or dnf) |
 | 2 | Build the archive | **control machine**: `tar -czf <unique temp file> config/freeswitch`. Unique name, so parallel deploys cannot clobber each other; removed at the end |
-| 3 | Stage | unpack the archive into `/opt/kntu-pbx-core/.staging/`, render `sip_profiles/internal.xml` into it |
-| 4 | Compare | `diff -rq` between the staged tree and `/opt/kntu-pbx-core/freeswitch` (ignoring `freeswitch.xml.fsxml` and `tls/`, which FreeSWITCH writes itself) → `same`, `changed` or `absent` |
+| 3 | Stage | unpack the archive into `/opt/kntu-pbx-core/.staging/`, render `sip_profiles/internal.xml`, `event_socket.conf.xml` and `kntu_hold/hold_audio.xml` into it |
+| 4 | Compare | `diff -rq` between the staged tree and `/opt/kntu-pbx-core/freeswitch` (ignoring `freeswitch.xml.fsxml` and `tls/`, which FreeSWITCH writes itself, and `kntu_hold/`, see 5b) → `same`, `changed` or `absent` |
 | 5 | Replace (only when `changed`/`absent` or `podman-compose.yml` differs) | `podman-compose down`, delete the deployed tree, move the staged tree in place, `podman-compose up -d`. **Active calls are dropped here.** |
+| 5b | Hold audio | when only `kntu_hold/` differs: copy it and `reloadxml`; no call is dropped |
 | 6 | Boot unit | install and enable `kntu-pbx-core.service`; starts the stack when the container is not running |
 | 7 | Readiness | waits until `fs_cli -x status` reports `UP` |
+| 7b | Call tracking | role `kntu_calls`: `/usr/local/sbin/kntu-pbx-calls`, `/etc/kntu-pbx/calls.json`, `kntu-pbx-calls.service` (§8.6) |
 | 8–10 | PowerShell module (with its Pester tests), profile, `Import-Module` line | `/root/.local/share/powershell/Modules/KntuPbxManager`, `/root/.config/powershell` |
 | 11–14 | Backup + retention | scripts, `/etc/default/kntu-pbx-backup` (`backup_keep`, `cdr_retention_days`), timer, `/etc/logrotate.d/kntu-pbx-cdr` (§15.4, §15.6) |
 | 15 | Backup + restore test | runs `kntu-pbx-backup.service` when the deploy changed something or the newest backup is older than a day, then `kntu-pbx-restore.sh --verify` |
@@ -296,16 +270,16 @@ ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/deploy_pbx.yml
 `site.yml` imports `infrastructure.yml`, `deploy_pbx.yml` and `deploy_monitoring.yml`, so one run deploys the whole system (KPBX-43):
 
 ```bash
-ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/site.yml
+ansible-playbook -i Ansible/inventory/staging Ansible/playbook/site.yml
 ```
 
 To check what would change without applying it:
 
 ```bash
-ansible-playbook -i Ansible/inventory/pbx.yml Ansible/playbook/deploy_pbx.yml --check
+ansible-playbook -i Ansible/inventory/staging Ansible/playbook/deploy_pbx.yml --check
 ```
 
-The playbooks have no tags.
+Check mode really stages and compares the configuration in a temporary folder on the server, so *Start the PBX container: changed* means that the real run drops active calls. The settings alone can be validated with `--tags validate`.
 
 ---
 
@@ -317,13 +291,14 @@ The playbooks have no tags.
 version: '3.8'
 services:
   freeswitch:
-    image: docker.io/safarov/freeswitch:latest
-    container_name: kntu_pbx_core
+    image: {{ pbx_image }}               # default docker.io/safarov/freeswitch:latest
+    container_name: {{ pbx_container }}  # default kntu_pbx_core
     network_mode: "host"
     restart: unless-stopped
     command: ["freeswitch", "-nonat"]
     volumes:
       - ./freeswitch:/etc/freeswitch:Z
+      - ./fs_cli.conf:/etc/fs_cli.conf:ro,Z      # login of fs_cli, mode 0600
       - /var/log/freeswitch:/var/log/freeswitch:z   # log + CDRs on the host
       - db_data:/var/lib/freeswitch/db
       - vm_data:/var/lib/freeswitch/storage
@@ -464,6 +439,7 @@ Order inside `dialplan/default.xml` (abridged):
 | | demos | `5000` IVR, `5900`/`5901` park, `9178`–`9198`, `9664` MOH … | Stock demos |
 | after `extension-intercom` | **`default/*.xml` included here** | | **Project extensions** (see below), before `Local_Extension` |
 | bottom | `refer`, `ruri`, `7004`, `enum`, `acknowledge_call` | | Fallbacks |
+| last | `unknown_number` | `^.+$` | Everything else: refused with `NO_ROUTE_DESTINATION` (404) |
 
 The project extensions, in the order in which they are tried:
 
@@ -520,11 +496,11 @@ A room is a `30XX` number that has a PIN in FreeSWITCH's database (`kaman_conf_p
 ```mermaid
 flowchart TD
     D([Caller dials 30XX]) --> P{PIN stored?}
-    P -- no --> NA(["room not active" (Persian), hang up])
+    P -- no --> NA(["room not active (Persian), hang up"])
     P -- yes --> M{Caller is a moderator?<br/>extension in kaman_conf_moderators}
     M -- yes --> C1([joined as moderator, no PIN])
     M -- no --> PIN["PIN prompt (Persian), 3 attempts, 8 s each"]
-    PIN -- wrong 3 times --> REJ(["invalid PIN" (Persian), CALL_REJECTED])
+    PIN -- wrong 3 times --> REJ(["invalid PIN (Persian), CALL_REJECTED"])
     PIN -- correct --> W{Moderators configured<br/>and none in the room?}
     W -- yes --> WAIT["joined with wait-mod:<br/>music on hold until a moderator arrives"]
     W -- no --> C2([joined])
@@ -601,9 +577,64 @@ File: `dialplan/default/03_voicemail.xml`
 | Number | Behaviour |
 |--------|-----------|
 | `VM_GATE_<ext>_on` | After hunting: `voicemail default <domain> <ext>` (caller leaves a message) |
-| `VM_GATE_<ext>_off` | After hunting with voicemail disabled for the extension: hang up |
+| `VM_GATE_<ext>_off` | After hunting with voicemail disabled for the extension: hang up with the reason of the last device (`CALL_REJECTED`, `USER_BUSY`, `NO_ANSWER`, …) |
 | `*97`, `*98` | `voicemail check default <domain> <caller id>`: the caller's own mailbox, only the voicemail PIN is asked (default PIN = extension number) |
 | `4000` | Stock main menu: asks for mailbox number and PIN |
+
+### 8.6 Several calls, hold and resume
+
+Files: `dialplan/default/01_sequential.xml`, `kntu_hold/`, `Ansible/templates/hold_audio.xml.j2`, `Ansible/files/callcontrol/kntu_pbx_calls.py`
+
+A busy extension is not refused: the hunting offers the call to the registered device in any case, and the device answers `180` (call waiting), `486` (no free line) or lets it ring. Hold is standard SIP: the phone sends a re-INVITE with `a=sendonly` or `a=inactive`, and FreeSWITCH plays the value of `hold_music` to the other party.
+
+```mermaid
+sequenceDiagram
+    participant A as A (1001)
+    participant F as FreeSWITCH
+    participant B as B (1002)
+    participant C as C (1003)
+    A->>F: INVITE 1002
+    F->>B: call 1
+    Note over A,B: call 1 ACTIVE
+    C->>F: INVITE 1002
+    F->>B: call 2 (call waiting)
+    B->>F: re-INVITE call 1, sendonly
+    F-->>A: announcement, then music
+    Note over A,F: call 1 HELD, A stays connected
+    B->>F: 200 OK call 2
+    Note over B,C: call 2 ACTIVE
+    B->>F: re-INVITE call 2 sendonly, call 1 sendrecv
+    Note over A,B: call 1 ACTIVE, call 2 HELD
+```
+
+**Hold audio.** `vars.xml` includes `kntu_hold/hold_audio.xml`, which sets the global `kntu_hold_audio`; the dial plan exports it as `hold_music` to both legs. (The `hold-music` parameter of the SIP profile has no effect while the global `hold_music` exists.) The dial plan reads the global again after `reloadxml`, so a change applies to the next hold.
+
+**State machine** of `kntu-pbx-calls`:
+
+```mermaid
+stateDiagram-v2
+    [*] --> RINGING: CHANNEL_CREATE
+    RINGING --> ANSWERED: CHANNEL_ANSWER
+    ANSWERED --> ACTIVE: CHANNEL_BRIDGE
+    ACTIVE --> HELD: CHANNEL_HOLD
+    HELD --> ACTIVE: CHANNEL_UNHOLD
+    ACTIVE --> ANSWERED: bridge left (voicemail, conference)
+    RINGING --> REJECTED: busy, declined
+    RINGING --> FAILED: other errors
+    RINGING --> ENDED: caller gave up
+    ANSWERED --> ENDED
+    ACTIVE --> ENDED
+    HELD --> ENDED
+```
+
+- Every change is made under one lock and written in one transaction to `/var/lib/kntu-pbx/calls/calls.db` (tables `calls`, `transitions`). Finished calls are kept for `call_history_days` (180). The database is created by the service itself; no migration step is needed.
+- After a restart of the service or a lost event socket the service compares its calls with `show channels`; calls that no longer exist are closed with the cause `LOST_TRACK`.
+- Commands go through a local socket that only root can open. They use `uuid_hold <uuid>`, `uuid_hold off <uuid>` and `uuid_kill <uuid>`, check the call's state first and wait until FreeSWITCH reports the change. Commands for the same call run one after the other.
+- A call held by the phone itself cannot be resumed with a command: only the phone can take its own hold back.
+
+**Phones.** The number of simultaneous calls is a setting of the phone. Zoiper and MicroSIP were not tested here; check in each client that call waiting / multiple lines is on, that answering a second call holds the first, and that "auto-reject when busy" or single-call mode is off.
+
+---
 
 ## 9. Operations
 
@@ -638,14 +669,14 @@ podman exec kntu_pbx_core fs_cli -x 'status'  # one-shot command
 
 ### 9.3 Applying config changes without a restart
 
-Dial plan and directory edits don't need a container restart:
+`deploy_pbx.yml` recreates the container when anything but the hold audio differs. To try a dial plan or directory change without that, copy the single file and reload:
 
 ```bash
-# on the control machine: sync only the config
-rsync -av --delete config/freeswitch/ root@SERVER:/opt/kntu-pbx-core/freeswitch/
-# on the server
-podman exec kntu_pbx_core fs_cli -x reloadxml
+scp config/freeswitch/dialplan/default/01_sequential.xml root@SERVER:/opt/kntu-pbx-core/freeswitch/dialplan/default/
+ssh root@SERVER podman exec kntu_pbx_core fs_cli -x reloadxml
 ```
+
+Do not `rsync` the whole tree: `event_socket.conf.xml`, `sip_profiles/internal.xml` and `kntu_hold/hold_audio.xml` on the server are rendered by Ansible.
 
 SIP profile changes need `sofia profile <name> restart`. Changes to `modules.conf.xml`, `switch.conf.xml` or `vars.xml` values used by profiles are safest with a full restart: `podman restart kntu_pbx_core` or a re-run of `deploy_pbx.yml`.
 
@@ -733,7 +764,7 @@ Checklist, most important first:
 
 | # | Item | How |
 |---|------|-----|
-| 1 | **Lock down the Event Socket** | `autoload_configs/event_socket.conf.xml`: set `listen-ip` to `127.0.0.1`, change `password` from `ClueCon`, and enable `<param name="apply-inbound-acl" value="loopback.auto"/>`. With host networking, ESL on `::` is reachable from the internet and gives **full control** of the PBX. |
+| 1 | **Event Socket** (done, `deploy_pbx.yml`) | listens on `127.0.0.1` with a generated password, ACL `loopback.auto`; the password is only in files with mode `0600`. Whoever has root on the PBX host still has full control |
 | 2 | **Change SIP passwords** | Replace `default_password=1234` in `vars.xml`, or better, give each user a unique random password (§10.1). |
 | 3 | **Change voicemail PINs** | Each user's `vm-password` equals the extension number |
 | 4 | **Firewall** | Allow 5060/5080 and the RTP range only from known networks. Drop 8021 completely. Close 5066/7443/8081/8082 if you don't use WebRTC. |
@@ -755,9 +786,9 @@ Checklist, most important first:
 
 `<X-PRE-PROCESS cmd="include" data="default/*.xml"/>` now sits right after the `global` extension in `dialplan/default.xml`, before `Local_Extension` and the stock conference ranges, so the project extensions (`00_pin_conference`, `01_sequential`, `02_conference`, `03_voicemail`) take priority. Keep their patterns narrow: a broad pattern there hijacks normal dialing.
 
-### 12.2 Event Socket exposed with the default password
+### 12.2 Event Socket with the default password — fixed
 
-`listen-ip="::"` and `password="ClueCon"` with host networking. Remote connections are refused: `event_socket.conf.xml` sets `apply-inbound-acl` to `loopback.auto` (also FreeSWITCH's default when the parameter is absent), so other hosts get `Access Denied, go away.` — but everything running on the PBX host itself, including the other host-networked containers, may connect with the default password. Change the password as in [§11](#11-security-hardening), item 1.
+The socket listened on `::` with the password `ClueCon`; the ACL refused other hosts, but every process on the PBX host could control the PBX. It now listens on `127.0.0.1` with a password generated by Ansible, which `fs_cli` reads from `/etc/fs_cli.conf` in the container.
 
 ### 12.3 Malformed `default_password` line in `vars.xml` — fixed
 
@@ -771,14 +802,14 @@ The `default_password` line was missing its closing `/>` (FreeSWITCH's pre-proce
 
 Task 1 used `ansible.builtin.dnf`. Both `deploy_pbx.yml` and `deploy_monitoring.yml` now use `ansible.builtin.package`, which picks apt or dnf automatically. What is still RHEL-specific is only the boot-time loading of the rate limit (the include line in `/etc/sysconfig/nftables.conf`).
 
-### 12.5 Inventory placeholders
+### 12.5 Inventory placeholders — fixed
 
-`{{ ansible_host }}` and the others are not valid YAML, and Ansible does not template inventory files. Fill them in by hand (see §5.1), or ship an `pbx.example.yml` and git-ignore the real one.
+The `{{ … }}` placeholders were not valid YAML. The inventories are valid now; see §5.1.
 
 ### 12.6 Stale files and unused variables
 
 - ~~`unarchive` never removes files that were deleted from the repo (§5.3).~~ Fixed: `deploy_pbx.yml` replaces the deployed tree wholesale when it differs (§5.3).
-- `project_dir`, `freeswitch_version` and `pwsh_version` are unused. Either wire them in (`image: docker.io/safarov/freeswitch:{{ freeswitch_version }}` via a template, `{{ project_dir }}` instead of the hard-coded path) or delete them.
+- ~~`project_dir`, `freeswitch_version` and `pwsh_version` are unused.~~ Removed. `pbx_dir`, `pbx_image` and `pbx_container` are used by the playbooks.
 - ~~The config archive goes to a fixed `/tmp/freeswitch_config.tar.gz` on the control machine.~~ Fixed: unique temporary name, removed at the end of the run.
 
 ### 12.7 Dial plan fragments without `<include>`
@@ -819,8 +850,8 @@ A `transfer` inside the dial plan (voicemail, PIN conference) overwrites `destin
 
 - `deploy_pbx.yml` recreates the container only when the configuration differs (§5.3); a run that changes nothing reports `changed=0`.
 - The Grafana admin password in `Ansible/credentials/grafana_admin_password` only applies when Grafana starts with an empty database. If it is changed in the web UI, the monitoring playbook stops at the Grafana check; reset it with `podman exec kntu_mon_grafana grafana cli --homepath /usr/share/grafana --config /etc/grafana/grafana.ini admin reset-admin-password '<password>'`.
-- The alert rules notify a webhook (`alert_webhook_url`); by default nothing listens on it.
-- SIP password `1234`, voicemail PIN = extension number, event-socket password `ClueCon` (§12.2): credential decisions, not changed here. Until the SIP password is changed, FreeSWITCH logs `CRIT WARNING: Change default_password in vars.xml!` for every call.
+- Without `alert_email_enabled` or `alert_webhook_url` the alerts are only visible in Grafana.
+- SIP password `1234`, voicemail PIN = extension number: credential decisions, not changed here. Until the SIP password is changed, FreeSWITCH logs `CRIT WARNING: Change default_password in vars.xml!` for every call.
 
 ### 12.15 Stacks stayed down after a reboot — fixed
 
@@ -862,13 +893,47 @@ The playbook tore the container down and started it again on every run, dropping
 
 `rtp-timeout-sec` / `rtp-hold-timeout-sec` are no longer read by FreeSWITCH 1.10; they only produced two warnings per profile on every start. Removed from all four profiles; the timeouts are channel variables (`media_timeout`, `media_hold_timeout`).
 
+### 12.24 A forged caller ID made anybody a moderator — fixed
+
+`conf_entry.lua` compared the caller ID with the list of moderators. The caller ID is chosen by the phone, so any registered user could enter a PIN room without the PIN. The script now uses the login name (`user_name`).
+
+### 12.25 Inventory settings were ignored — fixed
+
+Most settings were defined under `vars:` of the plays, which has a higher precedence than the inventory: a value in `group_vars` had no effect. See §5.1.
+
+### 12.26 The "service is down" rule missed a dead metrics collector — fixed
+
+node-exporter keeps serving the last metrics file, so `kntu_pbx_up` stayed `1` after the collector stopped. The rule now also checks the age of the file.
+
+### 12.27 The first deployment on a new server failed — fixed
+
+`deploy_pbx.yml` stopped at the logrotate check when logrotate had never run on the host, and `deploy_monitoring.yml` stopped because the folder for the alert rules did not exist.
+
+### 12.28 Refused calls ended as `NORMAL_CLEARING` — fixed
+
+With voicemail switched off, a declined or unanswered call was hung up with a fixed `NORMAL_CLEARING`, and a number that matched nothing fell off the end of the dial plan with the same cause. The caller now gets the reason of the last device, and unknown numbers are refused with `NO_ROUTE_DESTINATION`.
+
+### 12.29 One SIP error was enough for the alert — fixed
+
+The query of *SIP errors increasing* had no `queryType: instant`, so Loki returned a time series. Grafana could not compare it with the threshold and alerted because of the error (`execErrState: Alerting`).
+
+### 12.30 Stock in-call features are not reachable
+
+Pickup (`886`, `*8`, `**<ext>`), `*69` and the in-call keys `*1`–`*4` are bound in the stock `Local_Extension`, which `sequential_hunting_with_confirm` replaces. Found by reading the dial plan; not changed.
+
 ---
 
 ## 13. Troubleshooting
 
 | Symptom | Likely cause | Check / fix |
 |---------|--------------|-------------|
-| Playbook fails parsing the inventory | `{{ … }}` placeholders not replaced | §5.1 |
+| Playbook stops at *Check the settings* | a value in the inventory is missing or invalid | the message names it; §5.1 |
+| `fs_cli` says `Error Connecting` | `fs_cli.conf` does not match the event socket password | run `deploy_pbx.yml` |
+| Second caller goes to voicemail while the phone is in a call | the phone rejects a second call | allow several lines / call waiting on the phone; `kntu-pbx-calls history` shows the call |
+| Party on hold hears silence | mode `announcement_once` after the announcement, or the sound file is missing | `podman exec kntu_pbx_core fs_cli -x 'global_getvar kntu_hold_audio'` |
+| Holding a call and dialling a third party creates a conference | 3-way merge (§8.4), intended | let the third party call in instead |
+| `kntu-pbx-calls` shows no calls | service or event socket down | `kntu-pbx-calls status`; `journalctl -u kntu-pbx-calls` |
+| No alert mails | see `kntu-pbx-alertctl status` | `kntu-pbx-alertctl check`, then `test`; `journalctl -u kntu-pbx-alertd` |
 | `No package podman-compose available` (RHEL) | EPEL not enabled | `dnf install -y epel-release` |
 | Container exits immediately | XML error in config | `podman logs kntu_pbx_core`; look for `[ERR] … XML` with a file and line |
 | `Permission denied` on `/etc/freeswitch` | SELinux label | Add `:Z` to the volume (§6) |
@@ -1010,11 +1075,11 @@ PBX metrics (`kntu_pbx_*`):
 
 ### 15.3 Automated SIP tests and load test
 
-All suites run against the deployed PBX and need no agent on it. They read the PBX through `fs_cli`: set `KNTU_SSH_HOST` (`root@<pbx>`, key authentication) or run where `podman` can exec into the container.
+Except for the unit tests, all suites run against the deployed PBX and need no agent on it. They read the PBX through `fs_cli`: set `KNTU_SSH_HOST` (`root@<pbx>`, key authentication) or run where `podman` can exec into the container.
 
 ```bash
 export KNTU_PBX_HOST=192.168.21.52 KNTU_SIP_PASSWORD='…' KNTU_SSH_HOST=root@192.168.21.52
-pytest -v tests/            # SIPp suite + softphone suite (18 tests)
+pytest -v tests/            # SIPp (6), features (13), multi-call and hold (15), unit tests (68)
 ```
 
 **`tests/test_sip_calls.py`** drives SIPp **3.7+**; a test passes when SIPp exits with 0 (every expected message arrived):
@@ -1060,14 +1125,9 @@ Calls are started at up to `--max-rate` (10) per second (FreeSWITCH's `sessions-
 
 ### 15.5 Alert rules (KPBX-57)
 
-`Ansible/templates/grafana-alerting.yaml.j2` is rendered to `/opt/kntu-pbx-monitoring/grafana/provisioning/alerting/alerting.yaml`; Grafana loads it at start (the monitoring stack is recreated when the file changes). Folder *KNTU PBX*, evaluated every minute:
+`Ansible/templates/grafana-alerting.yaml.j2` is rendered to `/opt/kntu-pbx-monitoring/grafana/provisioning/alerting/alerting.yaml`; Grafana loads it at start (the monitoring stack is recreated when the file changes). Folder *KNTU PBX*, evaluated every minute. The README lists the eleven rules with their thresholds.
 
-| Rule | Query | Condition | For | No data |
-|------|-------|-----------|-----|---------|
-| KNTU PBX service is down | `max(kntu_pbx_up)` (Prometheus) | `< 1` | 2 min | Alerting (metric missing = collector or host down) |
-| KNTU PBX SIP errors increasing | `sum(count_over_time({job="freeswitch"} \|~ \`SIP auth failure\|Hangup .*\[(…)\]\` [5m]))` (Loki) | `> alert_sip_errors_threshold` (20) | 1 min | OK (no error line is the normal state) |
-
-Notifications go through the contact point `kntu-pbx-ops` (webhook POST to `alert_webhook_url`, default `http://127.0.0.1:9099/kntu-pbx-alerts`). Inventory variables (with the `pbx_` prefix) or `-e`: `alert_webhook_url`, `alert_sip_errors_threshold`, `alert_sip_errors_window`. States are shown under *Alerting → Alert rules*; the API: `/api/v1/provisioning/alert-rules`, `/api/alertmanager/grafana/api/v2/alerts`.
+*Service is down* and *event socket unavailable* also fire when their metric is missing or its file is older than 2 minutes; the other rules treat "no data" as normal. Because of the waiting times a dead PBX is reported after about 4 to 5 minutes. States are shown under *Alerting → Alert rules*; the API: `/api/v1/provisioning/alert-rules`, `/api/alertmanager/grafana/api/v2/alerts`.
 
 ### 15.6 Retention of logs and CDRs (KPBX-58)
 
@@ -1079,3 +1139,27 @@ Notifications go through the contact point `kntu-pbx-ops` (webhook POST to `aler
 | backups | `kntu-pbx-backup.sh` keeps the newest N archives | `backup_keep` | 14 |
 
 Nothing younger than the retention period is deleted; the live `*.csv` files are never touched.
+
+### 15.7 E-mail notifications
+
+```mermaid
+flowchart LR
+    PR[Prometheus] --> GR[Grafana rules]
+    LK[Loki] --> GR
+    GR -- "webhook + token<br/>127.0.0.1:9099" --> AD[kntu-pbx-alertd]
+    AD --> DB[("alerts.db<br/>state, deliveries")]
+    AD -- "SMTP, STARTTLS / TLS" --> MX[Mail server]
+    CLI["kntu-pbx-alertctl test"] --> MX
+```
+
+| Topic | Behaviour |
+|-------|-----------|
+| Subject | `CRITICAL - KNTU PBX service is down`, `RESOLVED - …`, `[TEST] CRITICAL - …` |
+| Content | alert, severity, status, service, host, time, description, measured values, recommended investigation |
+| Repetition | one mail per alert within `alert_email_cooldown_minutes`; at most `alert_email_max_per_hour` mails per hour in total |
+| Failed delivery | the mail is retried after 30 s, 2, 10, 30 and 60 minutes, then marked `failed`; attempts and errors are shown by `kntu-pbx-alertctl status` and in the journal |
+| Watchdog | Grafana and Prometheus are polled every minute; after 3 failures in a row the notifier reports them itself |
+| Protection | listens on `127.0.0.1`, needs the token; the SMTP password is only in `/etc/kntu-pbx/alertd.json` (mode `0600`) and is not logged; a login without TLS is refused |
+| Test mode | `kntu-pbx-alertctl test` sends one mail to `alert_email_test_recipient` only; it does not touch alerts or services |
+
+Configuration: README, *E-mail alerts*. Limit: when the PBX host itself is down, no mail is sent; use an external check for that.

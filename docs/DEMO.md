@@ -60,15 +60,22 @@ Get-Help Get-FsRegistration -Examples
 - [ ] When 1003 answers, all three are in `conf_1001` (`conference list`: 3 members) and the first line was released
 - [ ] 1002 hangs up → 1001 and 1003 stay connected
 
+## 3c. Second call, hold and announcement
+
+1. 1001 calls 1002 (talking). 1003 calls 1002; 1002 answers the second call.
+- [ ] 1001 stays connected and hears the announcement, then music
+- [ ] `kntu-pbx-calls list`: one call `HELD`, one `ACTIVE`
+- [ ] 1002 switches back → 1001 is `ACTIVE`, 1003 hears the announcement
+
 ## 4. Grafana dashboard
 
 - [ ] *Concurrent calls* and *Registrations* follow the live demo
 - [ ] Switch the time range (15 m → 24 h) and show auto-refresh (30 s)
 - [ ] *SIP errors*: register a phone with a wrong password once → an error appears (do not repeat 5×: Fail2Ban will ban the IP)
 - [ ] *Recent warnings and errors* and *Latest CDRs* panels show log lines from Loki
-- [ ] *Alerting → Alert rules*: **KNTU PBX service is down** and **KNTU PBX SIP errors increasing** exist (state Normal)
+- [ ] *Alerting → Alert rules*: eleven rules, among them **KNTU PBX service is down** and **KNTU PBX SIP errors increasing** (state Normal)
 
-The rules can be shown firing: `podman stop kntu_pbx_core` → after about 2 minutes the first rule is *Alerting*;
+The rules can be shown firing: `podman stop kntu_pbx_core` → after about 4 minutes the first rule is *Alerting*;
 `podman start kntu_pbx_core` (or `systemctl restart kntu-pbx-core`) → back to *Normal*.
 
 ## 5. Wrap-up (optional)

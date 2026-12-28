@@ -93,6 +93,9 @@ Fill in *Pass* or *Fail* after each test.
 | AT-19 | 4 | KPBX-51 | Load test | |
 | AT-20 | 4 | KPBX-59 | PowerShell unit tests (Pester) | |
 | AT-21 | 4 | KPBX-52, 53 | Documentation and demo rehearsal | |
+| AT-22 | extension | multi-call | Second call to a busy phone, hold, resume | |
+| AT-23 | extension | hold audio | Announcement for the party on hold | |
+| AT-24 | extension | e-mail alerts | Test mail and a real alert by mail | |
 
 ---
 
@@ -267,8 +270,8 @@ Clean-up: PS> `Remove-FsConferenceRoom -RoomNumber 3010 -Confirm:$false`
 
 | # | Do this | Expected |
 |---|---------|----------|
-| 1 | Grafana menu *Alerting → Alert rules*. | Two rules in the folder *KNTU PBX*: **KNTU PBX service is down** and **KNTU PBX SIP errors increasing**, state **Normal**. |
-| 2 | Server: `podman stop kntu_pbx_core`; wait **3 minutes**; reload the page. | *KNTU PBX service is down* → **Alerting**. |
+| 1 | Grafana menu *Alerting → Alert rules*. | Eleven rules in the folder *KNTU PBX*, among them **KNTU PBX service is down** and **KNTU PBX SIP errors increasing**, state **Normal**. |
+| 2 | Server: `podman stop kntu_pbx_core`; wait **5 minutes**; reload the page. | *KNTU PBX service is down* → **Alerting**. |
 | 3 | Server: `podman start kntu_pbx_core`; wait **2 minutes**; reload the page. | The rule is back to **Normal**. |
 
 ### Part 4 — Automated tests and documentation
@@ -278,7 +281,7 @@ Clean-up: PS> `Remove-FsConferenceRoom -RoomNumber 3010 -Confirm:$false`
 | # | Do this | Expected |
 |---|---------|----------|
 | 1 | Project laptop, in the project folder: `export KNTU_PBX_HOST=192.168.21.52 KNTU_SIP_PASSWORD=1234 KNTU_SSH_HOST=root@192.168.21.52` | — |
-| 2 | `pytest -v tests/` | `18 passed` after about 5 minutes (register, wrong password, basic call, hunting timeout, hunting reject, conference join, PIN rooms, wait for moderator, 3-way merge, blast dial, voicemail). |
+| 2 | `pytest -v tests/` | every test passes or is skipped, none fails, after about 7 minutes (register, wrong password, basic call, hunting timeout, hunting reject, conference join, PIN rooms, wait for moderator, 3-way merge, blast dial, voicemail). |
 
 #### AT-19 · Load test (KPBX-51, Sprint 4)
 
@@ -300,6 +303,39 @@ Clean-up: PS> `Remove-FsConferenceRoom -RoomNumber 3010 -Confirm:$false`
 | 1 | Open `README.md` in the repository (GitHub or editor). | The sections *Security*, *Conference*, *Management CLI* and *Monitoring* exist; the architecture diagram renders. |
 | 2 | Open `docs/DEMO.md`. | The live demo checklist (CLI, hunting, blast dial, PIN room, 3-way merge, dashboard, alert rules). |
 | 3 | Follow `docs/DEMO.md` once from start to end (rehearsal). | Every box can be ticked. |
+
+### Part 5 — Several calls, hold and e-mail alerts
+
+#### AT-22 · Second call to a busy phone, hold, resume
+
+Phone **1002** must allow several lines / call waiting. Do this once with Zoiper and once with MicroSIP: neither has been tested yet.
+
+| # | Do this | Expected |
+|---|---------|----------|
+| 1 | **1001** calls `1002`; **1002** answers. | Both hear each other. |
+| 2 | **1003** calls `1002`. | **1002** shows a second incoming call; the first call goes on. |
+| 3 | **1002** answers the second call. | **1002** and **1003** hear each other; **1001** stays connected and hears the announcement, then music. |
+| 4 | Server: `kntu-pbx-calls list` | 1001 → 1002 `HELD`, 1003 → 1002 `ACTIVE`. |
+| 5 | **1002** switches back to the first call. | **1001** and **1002** talk; **1003** hears the announcement. |
+| 6 | **1001** hangs up. | **1003** is still connected; **1002** can resume that call. |
+
+#### AT-23 · Announcement for the party on hold
+
+| # | Do this | Expected |
+|---|---------|----------|
+| 1 | Keep a call between **1001** and **1002** up. Project laptop: `ansible-playbook -i Ansible/inventory/pbx.local.yml Ansible/playbook/deploy_pbx.yml -e hold_audio_mode=announcement_repeat` | The call is not interrupted. |
+| 2 | **1002** puts the call on hold for 40 seconds. | **1001** hears the announcement several times, 10 seconds apart; **1002** hears nothing of it. |
+| 3 | Run the playbook again without `-e`. | The next hold plays the announcement once, then music. |
+
+#### AT-24 · Test mail and a real alert by mail
+
+Needs the mail settings of the README, *E-mail alerts*.
+
+| # | Do this | Expected |
+|---|---------|----------|
+| 1 | Server: `kntu-pbx-alertctl test --severity critical` | `sent`; the test recipient gets `[TEST] CRITICAL - …`, nobody else gets a mail. |
+| 2 | `podman stop kntu_pbx_core`; wait 6 minutes. | Mail `CRITICAL - KNTU PBX service is down` with host, time and recommended steps. |
+| 3 | `podman start kntu_pbx_core`; wait 4 minutes. | Mail `RESOLVED - KNTU PBX service is down`. |
 
 ---
 

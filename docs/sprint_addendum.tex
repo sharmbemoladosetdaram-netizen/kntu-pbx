@@ -1,0 +1,27 @@
+% Addendum to backlog_3.tex and backlog_4.tex. The original sprint documents stay unchanged.
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{booktabs,tabularx}
+\begin{document}
+\section*{KNTU PBX: addendum to the sprint backlogs (2026-12-29)}
+
+The items below were requested after Sprint 4. They extend existing items and replace none of them.
+
+\medskip
+\noindent\begin{tabularx}{\textwidth}{@{}lXl@{}}
+\toprule
+Topic & Requirement & Extends \\
+\midrule
+Several calls & A phone that is in a call receives further calls; each held party stays connected. & KPBX-49 \\
+Hold audio & The held party hears an announcement, music, or both; configurable with Ansible. & --- \\
+Call states & RINGING, ANSWERED, ACTIVE, HELD, ENDED, REJECTED, FAILED are stored with their times. & KPBX-45 \\
+Alert rules & Eleven rules instead of two. & KPBX-57 \\
+E-mail alerts & Alerts are mailed, with test mode, cooldown and delivery status. & KPBX-57 \\
+Moderators & Moderators are recognised by login instead of caller ID. & KPBX-37 \\
+Environments & Separate inventories for development, staging and production. & KPBX-43 \\
+\bottomrule
+\end{tabularx}
+
+\medskip
+\noindent Tests and open points: \texttt{docs/AUDIT\_REPORT.md}. Acceptance: AT-22 to AT-24 in \texttt{docs/ACCEPTANCE\_TEST\_PLAN.md}.
+\end{document}
