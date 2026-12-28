@@ -65,6 +65,11 @@
   <X-PRE-PROCESS cmd="set" data="domain=$${local_ip_v4}"/>
   <X-PRE-PROCESS cmd="set" data="domain_name=$${domain}"/>
   <X-PRE-PROCESS cmd="set" data="hold_music=local_stream://moh"/>
+  <!-- kntu_hold_audio: what the other party hears while a phone holds the call; 01_sequential.xml puts it
+       on both legs as the channel variable hold_music. The global hold_music above stays plain music,
+       because conferences, transfers and parking use it too. (The hold-music parameter of the SIP profiles
+       has no effect: FreeSWITCH reads the global variable first.) -->
+  <X-PRE-PROCESS cmd="include" data="kntu_hold/hold_audio.xml"/>
   <X-PRE-PROCESS cmd="set" data="use_profile=external"/>
   <X-PRE-PROCESS cmd="set" data="rtp_sdes_suites=AEAD_AES_256_GCM_8|AEAD_AES_128_GCM_8|AES_CM_256_HMAC_SHA1_80|AES_CM_192_HMAC_SHA1_80|AES_CM_128_HMAC_SHA1_80|AES_CM_256_HMAC_SHA1_32|AES_CM_192_HMAC_SHA1_32|AES_CM_128_HMAC_SHA1_32|AES_CM_128_NULL_AUTH"/>
   <!--

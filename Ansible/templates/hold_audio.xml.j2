@@ -1,0 +1,10 @@
+{% set announcement = 'file_string://$${conf_dir}/kntu_hold/announcement.wav' %}
+{% set audio = {
+  'announcement_once': announcement ~ '!silence_stream://-1',
+  'announcement_repeat': announcement ~ '!silence_stream://' ~ hold_announcement_pause_ms,
+  'moh': hold_music_stream,
+  'announcement_then_moh': announcement ~ '!' ~ hold_music_stream} %}
+<include>
+  <!-- What a caller hears while on hold. Rendered by Ansible: hold_audio_mode={{ hold_audio_mode }} -->
+  <X-PRE-PROCESS cmd="set" data="kntu_hold_audio={{ audio[hold_audio_mode] }}"/>
+</include>
