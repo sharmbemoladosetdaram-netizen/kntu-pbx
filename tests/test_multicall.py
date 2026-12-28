@@ -75,7 +75,8 @@ def cli():
 def record(cli, pbx, caller, state, callee=B):
     """The tracked call of this caller, once it has this state."""
     def find():
-        rows = [r for r in cli("--json", "history") + cli("--json", "list")
+        # in this order: a call that ends in between is then seen twice, and not missed
+        rows = [r for r in cli("--json", "list") + cli("--json", "history")
                 if r["caller"] == caller and r["callee"] == callee]
         rows.sort(key=lambda r: r["created_at"])
         return rows[-1] if rows and rows[-1]["state"] == state else None
