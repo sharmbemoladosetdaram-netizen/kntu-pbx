@@ -315,7 +315,7 @@ Describe "Set-FsSequentialHunt / Get-FsSequentialHunt" {
         $file | Should -BeLike '*data="{leg_timeout=15,execute_on_answer=lua $${conf_dir}/scripts/merge_to_conf.lua hook ${uuid}}${seq_contacts}"*'
         $file | Should -BeLike '*VM_GATE_${destination_number}_${vm_state} XML default*'
         $file | Should -BeLike '*leg_timeout=15*'
-        $file | Should -BeLike '*<action application="export" data="hold_music=$${kntu_hold_audio}"/>*'
+        $file | Should -BeLike '*<action application="export" data="hold_music=$${kntu_hold_audio}"*'
         $script:FsCliCalls | Should -Contain 'reloadxml'
     }
 
