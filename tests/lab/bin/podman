@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Stand-in for `podman exec <container> fs_cli -x <command>` inside the test container of the lab,
+which shares the network of the PBX but has no podman: the command goes through the Event Socket."""
+import json
+import sys
+
+sys.path.insert(0, "/repo/Ansible/files/callcontrol")
+from kntu_pbx_calls import EslClient  # noqa: E402
+
+if sys.argv[1:2] != ["exec"] or sys.argv[3:5] != ["fs_cli", "-x"]:
+    sys.exit("lab podman: only `exec <container> fs_cli -x <command>` is supported")
+with open("/lab/calls.json") as handle:
+    config = json.load(handle)
+client = EslClient(config["esl_host"], config["esl_port"], config["esl_password"])
+print(client.api(sys.argv[5]))
+client.close()

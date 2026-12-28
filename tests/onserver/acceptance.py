@@ -38,7 +38,7 @@ ROOM = "3001"
 PIN = "7777"
 
 results = []
-_port = [21100]          # Phone sockets are never closed (pbxtest keeps them in
+_port = [12100]          # Phone sockets are never closed (pbxtest keeps them in
                          # _phones), so every phone needs a fresh SIP port.
 
 

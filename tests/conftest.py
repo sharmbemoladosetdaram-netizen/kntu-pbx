@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from sipp_helper import Sipp, SippConfig, describe  # noqa: E402
 
-_ports = iter(range(21600, 21900))   # every phone needs its own SIP port
+_ports = iter(range(12600, 12900))   # one SIP port per phone, below the RTP range of FreeSWITCH (16384-32768)
 
 
 @pytest.fixture(scope="session")

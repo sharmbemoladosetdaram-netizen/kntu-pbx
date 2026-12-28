@@ -1,0 +1,27 @@
+---
+# Render the FreeSWITCH configuration exactly as deploy_pbx.yml does, for the test lab (lab.sh).
+- name: Render the PBX configuration for the lab
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  roles:
+    - ../../Ansible/playbook/roles/kntu_defaults
+  tasks:
+    - name: Copy the configuration
+      ansible.builtin.command: cp -R "{{ playbook_dir }}/../../config/freeswitch" "{{ lab_dir }}/freeswitch"
+      args:
+        creates: "{{ lab_dir }}/freeswitch"
+
+    - name: Render the templates
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../Ansible/{{ item.src }}"
+        dest: "{{ lab_dir }}/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {src: templates/internal.xml.j2, dest: freeswitch/sip_profiles/internal.xml}
+        - {src: templates/event_socket.conf.xml.j2, dest: freeswitch/autoload_configs/event_socket.conf.xml}
+        - {src: templates/fs_cli.conf.j2, dest: fs_cli.conf}
+        - {src: templates/hold_audio.xml.j2, dest: freeswitch/kntu_hold/hold_audio.xml}
+        - {src: playbook/roles/kntu_calls/templates/calls.json.j2, dest: calls.json}
+      loop_control:
+        label: "{{ item.dest }}"
