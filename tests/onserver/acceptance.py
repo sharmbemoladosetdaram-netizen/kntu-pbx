@@ -232,15 +232,17 @@ def t07_voicemail_check():
 
 def t08_voicemail_disabled():
     section("T08 voicemail disabled for 1001")
-    fs(f"db insert/kaman_vm_enabled/1001/off")
     a, b = phone("1004", auto=None), phone("1001", auto=None)
     assert a.wait_registration(15) and b.wait_registration(15)
-    call = a.invite("1001")
-    ended = wait_until(lambda: call.state == "ended", 45)
+    fs("db insert/kaman_vm_enabled/1001/off")
+    try:
+        call = a.invite("1001")
+        ended = wait_until(lambda: call.state == "ended", 45)
+    finally:                                  # an aborted run must not leave 1001 without voicemail
+        fs("db delete/kaman_vm_enabled/1001")
     events = [e[1] for e in call.events]
     check("T08 call ends without voicemail", bool(ended) and "answered" not in events,
           " -> ".join(events[-3:]))
-    fs("db delete/kaman_vm_enabled/1001")
     a.stop(); b.stop()
     channels_gone()
 
