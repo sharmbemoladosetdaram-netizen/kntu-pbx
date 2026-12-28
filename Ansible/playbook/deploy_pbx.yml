@@ -31,7 +31,8 @@
       ansible.builtin.shell: |
         set -e
         archive="$(mktemp /tmp/kntu-pbx-freeswitch_config.XXXXXX)"
-        tar -czf "$archive" -C "{{ playbook_dir }}/../../config" freeswitch
+        # COPYFILE_DISABLE: tar on macOS would add a "._name" file for every file
+        COPYFILE_DISABLE=1 tar -czf "$archive" -C "{{ playbook_dir }}/../../config" freeswitch
         echo "$archive"
       delegate_to: localhost
       run_once: true
@@ -185,12 +186,13 @@
     # --- hold audio: applied to the running PBX, no call is dropped ---
     - name: Install the hold audio
       ansible.builtin.copy:
-        src: "{{ pbx_dir }}/.staging/freeswitch/kntu_hold/"
-        dest: "{{ pbx_dir }}/freeswitch/kntu_hold/"
+        src: "{{ pbx_dir }}/.staging/freeswitch/kntu_hold/{{ item }}"
+        dest: "{{ pbx_dir }}/freeswitch/kntu_hold/{{ item }}"
         remote_src: true
         owner: root
         group: root
         mode: "0644"
+      loop: [announcement.wav, hold_audio.xml]
       when: not redeployed      # otherwise it was moved in place with everything else
       notify: Reload the hold audio
 
