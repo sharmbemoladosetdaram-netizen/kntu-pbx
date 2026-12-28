@@ -5,21 +5,8 @@
   hosts: pbx_servers
   become: true
 
-  vars:
-    monitoring_dir: /opt/kntu-pbx-monitoring
-    metrics_dir: /var/lib/kntu-pbx/metrics
-    grafana_port: 3000
-    grafana_admin_user: admin
-    # Set grafana_admin_password in inventory / vault. If unset, a random one is generated
-    # once and kept on the control machine in Ansible/credentials/ (git-ignored).
-    grafana_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../credentials/grafana_admin_password length=20 chars=ascii_letters,digits') }}"
-    # KPBX-57 alert rules. Notifications are POSTed to the webhook URL as JSON (chat bridge, ticket
-    # system, ...); the default address only exists inside the PBX host and nothing listens on it
-    # until you point it at a real receiver. Set these in the inventory with the pbx_ prefix, or
-    # pass -e alert_webhook_url=... on the command line.
-    alert_webhook_url: "{{ pbx_alert_webhook_url | default('http://127.0.0.1:9099/kntu-pbx-alerts') }}"
-    alert_sip_errors_threshold: "{{ pbx_alert_sip_errors_threshold | default(20) }}"
-    alert_sip_errors_window: "{{ pbx_alert_sip_errors_window | default(5) }}"
+  roles:
+    - kntu_defaults      # settings and their defaults: roles/kntu_defaults/defaults/main.yml
 
   tasks:
     - name: Ensure required packages are installed
@@ -98,7 +85,11 @@
       register: grafana_env
       no_log: true
 
-    # KPBX-57: alert rules "service down" and "SIP errors increasing", contact point and policy
+    - name: Deploy the e-mail notifications
+      ansible.builtin.include_role:
+        name: kntu_alertd
+
+    # KPBX-57: alert rules, contact points and policy
     - name: Deploy Grafana alert rules (provisioning)
       ansible.builtin.template:
         src: ../templates/grafana-alerting.yaml.j2
@@ -234,15 +225,13 @@
       changed_when: false
       failed_when: false
 
-    - name: Fail when the alert rules are not provisioned
+    - name: Fail when an alert rule is not provisioned
       ansible.builtin.fail:
-        msg: >-
-          Expected the alert rules 'KNTU PBX service is down' and 'KNTU PBX SIP errors increasing'
-          in Grafana (HTTP {{ alert_rules.status | default('?') }}), found: {{ (alert_rules.json | default([])) | selectattr('title', 'defined') | map(attribute='title') | list | join(', ') | default('nothing', true) }}
-      when: >-
-        alert_rules.status | default(0) != 200 or
-        (alert_rules.json | default([]) | selectattr('title', 'defined') | map(attribute='title') | list
-         | intersect(['KNTU PBX service is down', 'KNTU PBX SIP errors increasing'])) | length != 2
+        msg: "Grafana (HTTP {{ alert_rules.status | default('?') }}) lacks the alert rules: {{ missing_rules | join(', ') }}"
+      vars:
+        expected_rules: "{{ (lookup('ansible.builtin.template', '../templates/grafana-alerting.yaml.j2') | from_yaml).groups[0].rules | map(attribute='title') }}"
+        missing_rules: "{{ expected_rules | difference(alert_rules.json | default([]) | selectattr('title', 'defined') | map(attribute='title')) }}"
+      when: missing_rules | length > 0
 
     - name: Show monitoring endpoints
       ansible.builtin.debug:
@@ -250,4 +239,5 @@
           - "Grafana: http://{{ ansible_host }}:{{ grafana_port }}  (dashboard: KNTU PBX / KNTU PBX · Overview)"
           - "Grafana admin password (if generated): Ansible/credentials/grafana_admin_password on the control machine"
           - "Loki 127.0.0.1:3100 and Prometheus 127.0.0.1:9090 listen on localhost only"
-          - "Alert rules: KNTU PBX service is down, KNTU PBX SIP errors increasing (Alerting -> Alert rules); notifications go to {{ alert_webhook_url }}"
+          - "Alert rules: Grafana, Alerting -> Alert rules"
+          - "E-mail notifications: {{ 'enabled, test them with: kntu-pbx-alertctl test' if alert_email_enabled | bool else 'disabled (alert_email_enabled)' }}"

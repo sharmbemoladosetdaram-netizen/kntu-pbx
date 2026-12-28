@@ -1,0 +1,7 @@
+---
+- name: Restart alert mailer
+  ansible.builtin.systemd:
+    name: kntu-pbx-alertd
+    state: restarted
+    daemon_reload: true
+  when: not ansible_check_mode

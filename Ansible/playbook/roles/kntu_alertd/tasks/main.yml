@@ -1,0 +1,91 @@
+---
+- name: Remove the e-mail notifications when they are disabled
+  when: not alert_email_enabled | bool
+  block:
+    - name: Is the alert mailer installed?
+      ansible.builtin.stat:
+        path: /etc/systemd/system/kntu-pbx-alertd.service
+      register: alertd_unit
+
+    - name: Stop the alert mailer
+      ansible.builtin.systemd:
+        name: kntu-pbx-alertd
+        state: stopped
+        enabled: false
+      when: alertd_unit.stat.exists
+
+- name: Deploy the e-mail notifications
+  when: alert_email_enabled | bool
+  block:
+    - name: Create the directories of the alert mailer
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: /etc/kntu-pbx, mode: "0755"}
+        - {path: /var/lib/kntu-pbx, mode: "0755"}      # first: node-exporter reads metrics/ below it
+        - {path: /var/lib/kntu-pbx/alertd, mode: "0700"}
+
+    - name: Install the alert mailer
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/alerting/kntu_pbx_alertd.py"
+        dest: /usr/local/sbin/kntu-pbx-alertctl
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart alert mailer
+
+    - name: Configure the alert mailer
+      ansible.builtin.template:
+        src: alertd.json.j2
+        dest: /etc/kntu-pbx/alertd.json
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: Restart alert mailer
+
+    - name: Install the systemd unit of the alert mailer
+      ansible.builtin.template:
+        src: kntu-pbx-alertd.service.j2
+        dest: /etc/systemd/system/kntu-pbx-alertd.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart alert mailer
+
+    - name: Enable the alert mailer
+      ansible.builtin.systemd:
+        name: kntu-pbx-alertd
+        state: started
+        enabled: true
+        daemon_reload: true
+      when: not ansible_check_mode      # the unit file does not exist in check mode
+
+    - name: Apply a changed mailer now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check that the alert mailer answers
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ alert_email_port }}/health"
+      register: alertd_health
+      until: alertd_health.status == 200
+      retries: 10
+      delay: 1
+      when: not ansible_check_mode
+
+    # A mail server that is down must not stop a deployment, but it must not go unnoticed either.
+    - name: Check the SMTP login (sends nothing)
+      ansible.builtin.command: /usr/local/sbin/kntu-pbx-alertctl check
+      register: alertd_smtp
+      changed_when: false
+      failed_when: false
+      when: not ansible_check_mode
+
+    - name: Show the result of the SMTP check
+      ansible.builtin.debug:
+        msg: "{{ 'OK: ' if alertd_smtp.rc == 0 else 'WARNING, e-mails cannot be delivered: ' }}{{ alertd_smtp.stdout }}{{ alertd_smtp.stderr }}"
+      when: not ansible_check_mode

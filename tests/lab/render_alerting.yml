@@ -1,0 +1,20 @@
+---
+# Render the alerting configuration exactly as deploy_monitoring.yml does, for alerting.sh.
+- name: Render the alerting configuration for the lab
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  roles:
+    - ../../Ansible/playbook/roles/kntu_defaults
+  tasks:
+    - name: Render the templates
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../../Ansible/{{ item.src }}"
+        dest: "{{ lab_dir }}/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - {src: templates/grafana-alerting.yaml.j2, dest: provisioning/alerting/alerting.yaml}
+        - {src: templates/grafana.env.j2, dest: grafana.env}
+        - {src: playbook/roles/kntu_alertd/templates/alertd.json.j2, dest: alertd.json}
+      loop_control:
+        label: "{{ item.dest }}"

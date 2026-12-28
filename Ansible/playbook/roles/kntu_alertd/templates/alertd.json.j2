@@ -1,0 +1,11 @@
+{{ {
+  'smtp': {'host': alert_email_smtp_host, 'port': alert_email_smtp_port | int, 'tls': alert_email_smtp_tls,
+           'username': alert_email_smtp_username, 'password': alert_email_smtp_password,
+           'ca_file': alert_email_smtp_ca_file or none},
+  'sender': alert_email_from, 'recipients': alert_email_recipients, 'test_recipient': alert_email_test_recipient,
+  'min_severity': alert_email_min_severity, 'cooldown_seconds': (alert_email_cooldown_minutes | int) * 60,
+  'send_resolved': alert_email_send_resolved | bool, 'max_per_hour': alert_email_max_per_hour | int,
+  'listen_port': alert_email_port | int, 'token': alert_email_token, 'hostname': ansible_facts['hostname'],
+  'watch': [{'name': 'Grafana', 'url': 'http://127.0.0.1:' ~ grafana_port ~ '/api/health'},
+            {'name': 'Prometheus', 'url': 'http://127.0.0.1:9090/-/ready'}]
+} | to_nice_json }}

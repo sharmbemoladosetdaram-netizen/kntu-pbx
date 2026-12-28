@@ -1,26 +1,88 @@
 apiVersion: 1
 # KPBX-57: alert rules for the KNTU PBX. Grafana loads this file at start (provisioning), so the
-# rules and the contact point cannot be changed in the web UI; change the inventory variables and
-# run deploy_monitoring.yml instead:
-#   alert_webhook_url             where notifications are POSTed (see contactPoints below)
-#   alert_sip_errors_threshold    SIP errors within alert_sip_errors_window minutes that raise an alert
-#   alert_sip_errors_window       minutes
+# rules and the contact point cannot be changed in the web UI; change the inventory variables
+# (alert_*, see playbook/roles/kntu_defaults/defaults/main.yml) and run deploy_monitoring.yml instead.
 # States (Normal / Pending / Alerting) are shown in Grafana: Alerting -> Alert rules.
 
 {%- set sip_error_pattern = 'SIP auth failure|Hangup .*\\[(NO_ROUTE_DESTINATION|CALL_REJECTED|USER_BUSY|NO_ANSWER|NO_USER_RESPONSE|USER_NOT_REGISTERED|UNALLOCATED_NUMBER|NORMAL_TEMPORARY_FAILURE|INCOMPATIBLE_DESTINATION|RECOVERY_ON_TIMER_EXPIRE|DESTINATION_OUT_OF_ORDER)\\]' %}
+
+{#- a rule: query A (Prometheus unless datasource is given), alert when A <op> limit for <hold> #}
+{%- macro rule(uid, title, severity, service, expr, op, limit, summary, runbook, hold='2m', no_data='OK', datasource='kntu-prometheus', range=300) %}
+      - uid: {{ uid }}
+        title: {{ title }}
+        condition: C
+        for: {{ hold }}
+        noDataState: {{ no_data }}
+        execErrState: Alerting
+        isPaused: false
+        annotations:
+          summary: {{ summary | to_json }}
+          runbook: {{ runbook | to_json }}
+        labels:
+          severity: {{ severity }}
+          service: {{ service }}
+        data:
+          - refId: A
+            relativeTimeRange:
+              from: {{ range }}
+              to: 0
+            datasourceUid: {{ datasource }}
+            model:
+              editorMode: code
+              expr: {{ expr | to_json }}
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              range: false
+              refId: A
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              conditions:
+                - evaluator:
+                    params: [{{ limit }}]
+                    type: {{ op }}
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+                  type: query
+              datasource:
+                type: __expr__
+                uid: __expr__
+              expression: A
+              instant: true
+              intervalMs: 1000
+              maxDataPoints: 43200
+              refId: C
+              type: threshold
+{% endmacro %}
 
 contactPoints:
   - orgId: 1
     name: kntu-pbx-ops
     receivers:
+{% if alert_email_enabled | bool %}
+      # kntu-pbx-alertd on this host sends the e-mails (deduplication, retry, delivery status)
+      - uid: kntu-pbx-email
+        type: webhook
+        settings:
+          url: "http://127.0.0.1:{{ alert_email_port }}/kntu-pbx-alerts"
+          httpMethod: POST
+          authorization_scheme: Bearer
+          authorization_credentials: $__env{KNTU_ALERTD_TOKEN}
+{% endif %}
+{% if alert_webhook_url or not alert_email_enabled | bool %}
       - uid: kntu-pbx-webhook
         type: webhook
-        # Every notification is POSTed as JSON to this URL: point it at whatever should receive
-        # the alerts (chat webhook bridge, ticket system, ...). The default address only exists
-        # inside the PBX host and nothing listens on it until you do.
+        # Every notification is POSTed as JSON to this URL (alert_webhook_url): a chat bridge, a ticket
+        # system, ... Without e-mail and without a URL, nothing listens on the default address.
         settings:
-          url: "{{ alert_webhook_url }}"
+          url: "{{ alert_webhook_url or 'http://127.0.0.1:9099/kntu-pbx-alerts' }}"
           httpMethod: POST
+{% endif %}
 
 policies:
   - orgId: 1
@@ -37,106 +99,49 @@ groups:
     folder: KNTU PBX
     interval: 1m
     rules:
-      # --- service stopped: FreeSWITCH does not answer fs_cli, or its metrics stopped arriving ---
-      - uid: kntu-pbx-service-down
-        title: KNTU PBX service is down
-        condition: C
-        for: 2m
-        noDataState: Alerting      # no kntu_pbx_up metric at all: metrics timer / node-exporter down
-        execErrState: Alerting
-        isPaused: false
-        annotations:
-          summary: "FreeSWITCH in kntu_pbx_core does not answer fs_cli (kntu_pbx_up < 1) for 2 minutes, or its metric is missing."
-          runbook: "ssh to the PBX: podman ps -f name=kntu_pbx_core; systemctl status kntu-pbx-core.service kntu-pbx-metrics.timer"
-        labels:
-          severity: critical
-          service: freeswitch
-        data:
-          - refId: A
-            relativeTimeRange:
-              from: 300
-              to: 0
-            datasourceUid: kntu-prometheus
-            model:
-              editorMode: code
-              expr: max(kntu_pbx_up)
-              instant: true
-              intervalMs: 1000
-              maxDataPoints: 43200
-              range: false
-              refId: A
-          - refId: C
-            datasourceUid: __expr__
-            model:
-              conditions:
-                - evaluator:
-                    params: [1]
-                    type: lt
-                  operator:
-                    type: and
-                  query:
-                    params: [C]
-                  reducer:
-                    type: last
-                  type: query
-              datasource:
-                type: __expr__
-                uid: __expr__
-              expression: A
-              instant: true
-              intervalMs: 1000
-              maxDataPoints: 43200
-              refId: C
-              type: threshold
-
-      # --- SIP errors increasing: failed authentications and failed calls in the FreeSWITCH log ---
-      - uid: kntu-pbx-sip-errors
-        title: KNTU PBX SIP errors increasing
-        condition: C
-        for: 1m
-        noDataState: OK             # no error line at all is the normal state
-        execErrState: Alerting
-        isPaused: false
-        annotations:
-          summary: "More than {{ alert_sip_errors_threshold }} SIP errors (failed authentications, failed calls) in {{ alert_sip_errors_window }} minutes."
-          runbook: "Grafana dashboard KNTU PBX Overview, panel 'SIP errors'; fail2ban-client status freeswitch-sip; sofia global siptrace on"
-        labels:
-          severity: warning
-          service: freeswitch
-        data:
-          - refId: A
-            relativeTimeRange:
-              from: {{ (alert_sip_errors_window | int) * 60 }}
-              to: 0
-            datasourceUid: kntu-loki
-            model:
-              editorMode: code
-              expr: 'sum(count_over_time({job="freeswitch"} |~ `{{ sip_error_pattern }}` [{{ alert_sip_errors_window }}m]))'
-              instant: true
-              intervalMs: 1000
-              maxDataPoints: 43200
-              range: false
-              refId: A
-          - refId: C
-            datasourceUid: __expr__
-            model:
-              conditions:
-                - evaluator:
-                    params: [{{ alert_sip_errors_threshold }}]
-                    type: gt
-                  operator:
-                    type: and
-                  query:
-                    params: [C]
-                  reducer:
-                    type: last
-                  type: query
-              datasource:
-                type: __expr__
-                uid: __expr__
-              expression: A
-              instant: true
-              intervalMs: 1000
-              maxDataPoints: 43200
-              refId: C
-              type: threshold
+      # node-exporter keeps serving the last textfile when its writer dies, so the age of the file counts too
+{{ rule('kntu-pbx-service-down', 'KNTU PBX service is down', 'critical', 'freeswitch',
+        'max(kntu_pbx_up) * (time() - max(node_textfile_mtime_seconds{file=~".*/kntu_pbx[.]prom"}) < bool 120)', 'lt', 1,
+        'FreeSWITCH in ' ~ pbx_container ~ ' has not answered fs_cli for 2 minutes, or its metrics are missing or older than 2 minutes.',
+        'ssh to the PBX: podman ps -a -f name=' ~ pbx_container ~ '; systemctl status kntu-pbx-core.service kntu-pbx-metrics.timer; tail -50 /var/log/freeswitch/freeswitch.log',
+        no_data='Alerting') }}
+{{ rule('kntu-pbx-esl-down', 'KNTU PBX event socket unavailable', 'critical', 'call-control',
+        'max(kntu_pbx_esl_up) * (time() - max(node_textfile_mtime_seconds{file=~".*/kntu_pbx_calls[.]prom"}) < bool 120)', 'lt', 1,
+        'The call tracking service has not reached the FreeSWITCH event socket for 2 minutes, or it does not run. Calls continue, but are neither recorded nor controllable.',
+        'systemctl status kntu-pbx-calls; journalctl -u kntu-pbx-calls -n 50; ss -ltnp sport = :' ~ esl_port,
+        no_data='Alerting') }}
+{{ rule('kntu-pbx-calldb-down', 'KNTU PBX call database failure', 'critical', 'call-control',
+        'max(kntu_pbx_calldb_up)', 'lt', 1,
+        'The call tracking service cannot write its database /var/lib/kntu-pbx/calls/calls.db.',
+        'df -h /var/lib/kntu-pbx; ls -l /var/lib/kntu-pbx/calls; journalctl -u kntu-pbx-calls -n 50') }}
+{{ rule('kntu-pbx-callcontrol-failures', 'KNTU PBX call control failing', 'warning', 'call-control',
+        'sum(increase(kntu_pbx_callcontrol_failures_total[5m]))', 'gte', alert_callcontrol_failures_threshold,
+        'At least ' ~ alert_callcontrol_failures_threshold ~ ' hold, resume or hang-up commands failed in 5 minutes.',
+        'journalctl -u kntu-pbx-calls -n 50; kntu-pbx-calls list; podman exec ' ~ pbx_container ~ ' fs_cli -x "show channels"', hold='0s') }}
+{{ rule('kntu-pbx-sip-errors', 'KNTU PBX SIP errors increasing', 'warning', 'freeswitch',
+        'sum(count_over_time({job="freeswitch"} |~ `' ~ sip_error_pattern ~ '` [' ~ alert_sip_errors_window ~ 'm]))', 'gt', alert_sip_errors_threshold,
+        'More than ' ~ alert_sip_errors_threshold ~ ' SIP errors (failed registrations and authentications, failed calls) in ' ~ alert_sip_errors_window ~ ' minutes.',
+        "Grafana dashboard KNTU PBX Overview, panel 'SIP errors'; fail2ban-client status freeswitch-sip; sofia global siptrace on",
+        hold='1m', datasource='kntu-loki', range=(alert_sip_errors_window | int) * 60) }}
+{{ rule('kntu-pbx-call-failures', 'KNTU PBX call failure rate abnormal', 'warning', 'freeswitch',
+        '100 * sum(increase(kntu_pbx_calls_finished_total{outcome="FAILED"}[15m])) / (sum(increase(kntu_pbx_calls_finished_total[15m])) >= ' ~ alert_call_failure_min_calls ~ ')', 'gt', alert_call_failure_percent,
+        'More than ' ~ alert_call_failure_percent ~ ' % of the calls that ended in the last 15 minutes failed.',
+        'kntu-pbx-calls history (column cause); sofia status; Grafana dashboard KNTU PBX Overview') }}
+{{ rule('kntu-pbx-concurrent-calls', 'KNTU PBX concurrent calls excessive', 'warning', 'freeswitch',
+        'max(kntu_pbx_active_calls)', 'gt', alert_concurrent_calls_threshold,
+        'More than ' ~ alert_concurrent_calls_threshold ~ ' calls at the same time.',
+        'kntu-pbx-calls list; check for a call loop or toll fraud (many calls from one extension)') }}
+{{ rule('kntu-pbx-registrations-lost', 'KNTU PBX registrations lost', 'critical', 'freeswitch',
+        '100 * (1 - max(kntu_pbx_registrations) / (max(max_over_time(kntu_pbx_registrations[1h])) >= ' ~ alert_registration_min_devices ~ '))', 'gt', alert_registration_drop_percent,
+        'More than ' ~ alert_registration_drop_percent ~ ' % of the devices registered within the last hour are gone.',
+        'podman exec ' ~ pbx_container ~ ' fs_cli -x "sofia status profile internal reg"; check the network of the phones; fail2ban-client status freeswitch-sip') }}
+{{ rule('kntu-pbx-cpu', 'KNTU PBX CPU usage high', 'warning', 'host',
+        '100 * (1 - avg(rate(node_cpu_seconds_total{mode="idle"}[5m])))', 'gt', alert_cpu_percent,
+        'CPU usage of the PBX host above ' ~ alert_cpu_percent ~ ' % for 5 minutes; call audio may stutter.', 'top; podman stats --no-stream', hold='5m') }}
+{{ rule('kntu-pbx-memory', 'KNTU PBX memory usage high', 'warning', 'host',
+        '100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)', 'gt', alert_memory_percent,
+        'Memory usage of the PBX host above ' ~ alert_memory_percent ~ ' % for 5 minutes.', 'free -m; podman stats --no-stream', hold='5m') }}
+{{ rule('kntu-pbx-disk', 'KNTU PBX disk almost full', 'critical', 'host',
+        'max(100 * (1 - node_filesystem_avail_bytes{fstype=~"ext4|xfs|btrfs"} / node_filesystem_size_bytes))', 'gt', alert_disk_percent,
+        'A file system of the PBX host is more than ' ~ alert_disk_percent ~ ' % full. A full disk stops the call database, voicemail, CDRs and logs.',
+        'df -h; du -xsh /var/log/freeswitch /var/backups/kntu-pbx /var/lib/containers', hold='5m') }}

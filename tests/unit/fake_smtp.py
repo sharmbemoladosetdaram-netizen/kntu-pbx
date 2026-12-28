@@ -8,14 +8,14 @@ import threading
 
 
 class FakeSmtp:
-    def __init__(self, certificate=None, users=None):
+    def __init__(self, certificate=None, users=None, port=0):
         self.messages, self.recipients, self.logins = [], [], []
         self.refuse, self.users = None, users
         self.context = None
         if certificate:
             self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.context.load_cert_chain(certificate)
-        self.sock = socket.create_server(("127.0.0.1", 0))
+        self.sock = socket.create_server(("127.0.0.1", port))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
 
