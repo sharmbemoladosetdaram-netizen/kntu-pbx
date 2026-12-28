@@ -282,7 +282,8 @@
       register: cdr_logrotate
 
     - name: Check the CDR logrotate policy
-      ansible.builtin.command: logrotate -d /etc/logrotate.d/kntu-pbx-cdr
+      # -s /dev/null: on a server where logrotate has never run its state file is missing, which is no error here
+      ansible.builtin.command: logrotate -d -s /dev/null /etc/logrotate.d/kntu-pbx-cdr
       register: cdr_logrotate_check
       changed_when: false
       failed_when: cdr_logrotate_check.rc != 0 or 'error' in (cdr_logrotate_check.stdout + cdr_logrotate_check.stderr) | lower

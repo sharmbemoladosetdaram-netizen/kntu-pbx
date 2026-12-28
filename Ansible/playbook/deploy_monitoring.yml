@@ -39,6 +39,7 @@
         mode: "0755"
       loop:
         - "{{ monitoring_dir }}"
+        - "{{ monitoring_dir }}/grafana/provisioning/alerting"     # not part of the repository: only the rendered rules go in
         - "{{ metrics_dir }}"
         - /var/log/freeswitch
 
