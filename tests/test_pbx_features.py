@@ -13,18 +13,13 @@ the container:
 """
 import os
 import re
-import sys
 import time
-from pathlib import Path
 
 import pytest
-
-from sipp_helper import SippConfig
 
 ROOM, PIN = "3050", "4321"
 PIN_PROMPT_SECONDS = 4.5      # welcome_enter_pin.wav takes ~3.6 s; digits typed while it plays are not collected
 HUNT_TIMEOUT = int(os.environ.get("KNTU_HUNT_TIMEOUT", "15"))   # leg_timeout in 01_sequential.xml
-_ports = iter(range(21600, 21900))   # every phone needs its own SIP port
 
 
 def room_name(pbx, room):
@@ -34,42 +29,6 @@ def room_name(pbx, room):
 
 def wait(pbx, predicate, timeout, interval=0.25):
     return pbx.wait_until(predicate, timeout, interval)
-
-
-@pytest.fixture(scope="session")
-def pbx():
-    """The softphone library, configured for the PBX under test.  Skips when there is no fs_cli."""
-    cfg = SippConfig()
-    if not cfg.host or not cfg.password:
-        pytest.skip("PBX feature tests need KNTU_PBX_HOST and KNTU_SIP_PASSWORD")
-    os.environ.setdefault("PBX_SERVER", cfg.host)
-    os.environ.setdefault("PBX_SIP_PASSWORD", cfg.password)
-    os.environ.setdefault("PBX_LOCAL_IP", cfg.local_ip or cfg.host)
-    if os.environ.get("KNTU_SSH_HOST"):
-        os.environ.setdefault("PBX_SSH_HOST", os.environ["KNTU_SSH_HOST"])
-    sys.path.insert(0, str(Path(__file__).resolve().parent / "onserver"))
-    import pbxtest
-    if "UP" not in pbxtest.fs("status"):
-        pytest.skip("cannot run fs_cli on the PBX: set KNTU_SSH_HOST (e.g. root@<pbx ip>) "
-                    "or run the tests where podman can exec into the container")
-    return pbxtest
-
-
-@pytest.fixture
-def phones(pbx):
-    """make(user, answer=None) -> registered softphone; answer = seconds until it answers a call."""
-    made = []
-
-    def make(user, answer=None):
-        phone = pbx.Phone(user, next(_ports), pbx.PASSWORD, auto_answer_delay=answer)
-        assert phone.wait_registration(15), f"phone {user} did not register"
-        made.append(phone)
-        return phone
-
-    yield make
-    for phone in made:
-        phone.stop()
-    wait(pbx, lambda: "0 total" in pbx.fs("show channels"), 15)
 
 
 @pytest.fixture

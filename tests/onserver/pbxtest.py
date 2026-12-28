@@ -32,6 +32,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 
 SERVER = os.environ.get("PBX_SERVER", "192.168.21.52")
 LOCAL_IP = os.environ.get("PBX_LOCAL_IP", SERVER)
@@ -67,7 +68,44 @@ def _ulaw(sample):
 # One 20 ms packet of 440 Hz at about -14 dBFS. Real audio, not silence: mod_voicemail
 # and other recorders run silence detection (record-silence-hits) and discard
 # messages that contain only comfort silence.
-TONE = bytes(_ulaw(int(6000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(160))
+def tone(frequency):
+    """One 20 ms PCMU packet of a sine wave (multiples of 50 Hz continue seamlessly)."""
+    return bytes(_ulaw(int(6000 * math.sin(2 * math.pi * frequency * i / 8000))) for i in range(160))
+
+
+def _linear(byte):
+    """Decode one mu-law byte into a 16-bit linear PCM sample."""
+    byte = ~byte & 0xFF
+    sample = (((byte & 0x0F) << 3) + 0x84) << ((byte >> 4) & 0x07)
+    return 0x84 - sample if byte & 0x80 else sample - 0x84
+
+
+LINEAR = [_linear(value) for value in range(256)]
+
+
+def tone_share(audio, frequency):
+    """Share (0..1) of the energy of PCMU audio that is a sine wave of this frequency (Goertzel)."""
+    samples = [LINEAR[value] for value in audio]
+    energy = sum(sample * sample for sample in samples)
+    if not samples or energy < 100 * len(samples):              # silence
+        return 0.0
+    factor, s1, s2 = 2 * math.cos(2 * math.pi * frequency / 8000), 0.0, 0.0
+    for sample in samples:
+        s1, s2 = sample + factor * s1 - s2, s1
+    return 2 * (s1 * s1 + s2 * s2 - factor * s1 * s2) / (len(samples) * energy)
+
+
+def ulaw_file(path):
+    """A 16 bit mono 8 kHz WAV file as PCMU: what a phone receives when the PBX plays it."""
+    with wave.open(str(path)) as source:
+        assert (source.getframerate(), source.getnchannels(), source.getsampwidth()) == (8000, 1, 2), path
+        frames = source.readframes(source.getnframes())
+    return bytes(_ulaw(sample) for (sample,) in struct.iter_unpack("<h", frames))
+
+
+def loudness(audio):
+    """RMS level of PCMU audio (0 = digital silence, the test tones are about 4200)."""
+    return math.sqrt(sum(LINEAR[value] ** 2 for value in audio) / len(audio)) if audio else 0.0
 
 
 def fs(cmd):
@@ -192,6 +230,8 @@ class Call:
         self.code = 0                         # final response code of an outgoing call
         self.digits = ""                      # DTMF received from the PBX
         self.rtp_tx = self.rtp_rx = 0
+        self.audio = bytearray()              # the last 60 s of received PCMU audio
+        self.held = False                     # this phone put the call on hold
         self.events = []                      # (time, text) timeline
         self.dtmf = []                        # digits queued for sending
         self.peer = None                      # (ip, port) media destination
@@ -200,6 +240,7 @@ class Call:
         self.ts = random.randrange(1 << 31)
         self._dtmf_i = self._dtmf_ts = 0
         self._invite_cseq = 0
+        self._invite_branch = ""
         self._invite_headers = None           # the inbound INVITE we are answering
         self._pending = {}                    # method -> (sdp, extra) awaiting digest auth
         self.rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -209,6 +250,14 @@ class Call:
 
     def note(self, text):
         self.events.append((round(time.time(), 3), text))
+
+    def listen(self, seconds=1.0):
+        """Record what this phone hears from now on; returns PCMU audio (b"" when no RTP arrives)."""
+        with self.phone.lock:
+            self.audio.clear()
+        time.sleep(seconds)
+        with self.phone.lock:
+            return bytes(self.audio)
 
     def sdp(self):
         return (f"v=0\r\no=pbxtest {self.ssrc} 1 IN IP4 {LOCAL_IP}\r\ns=pbxtest\r\n"
@@ -222,16 +271,20 @@ class Call:
         if conn and media and media.group(1) != "0":
             self.peer = (conn.group(1), int(media.group(1)))
 
-    def send(self, method, extra=(), body="", auth=None, cseq=None):
-        """Send a request; cseq must repeat the INVITE number for ACK and CANCEL."""
+    def send(self, method, extra=(), body="", auth=None, cseq=None, success=False):
+        """Send a request; cseq must repeat the INVITE number for ACK and CANCEL.  CANCEL and the ACK of
+        an error response belong to the INVITE transaction: they repeat its Via branch as well."""
         if cseq is None:
             cseq = self.phone.next_cseq()
+        via = branch()
         if method == "INVITE":
-            self._invite_cseq = cseq
+            self._invite_cseq, self._invite_branch = cseq, via
+        elif method == "CANCEL" or (method == "ACK" and not success):
+            via = self._invite_branch
         headers = [
-            ("Via", f"SIP/2.0/UDP {LOCAL_IP}:{self.phone.port};branch={branch()};rport"),
+            ("Via", f"SIP/2.0/UDP {LOCAL_IP}:{self.phone.port};branch={via};rport"),
             ("Max-Forwards", "70"),
-            ("From", f"<sip:{self.phone.user}@{SERVER}>;tag={self.local_tag}"),
+            ("From", f"<sip:{self.phone.identity}@{SERVER}>;tag={self.local_tag}"),
             ("To", f"<sip:{self.number}@{SERVER}>" + (f";tag={self.remote_tag}" if self.remote_tag else "")),
             ("Call-ID", self.id),
             ("CSeq", f"{cseq} {method}"),
@@ -286,13 +339,15 @@ class Call:
     def send_dtmf(self, digits):
         self.dtmf.extend(digits)
 
-    def hold(self, on=True):
-        """Put the call on hold (re-INVITE with a=sendonly, as phones do before a second call),
-        or resume it (a=sendrecv).  FreeSWITCH sets media_audio_mode=recvonly on a held leg."""
+    def hold(self, on=True, mode="sendonly"):
+        """Put the call on hold (re-INVITE with a=sendonly, as phones do before a second call; some
+        phones use a=inactive), or resume it (a=sendrecv).  FreeSWITCH sets media_audio_mode=recvonly
+        on a held leg."""
         with self.phone.lock:
             if self.state != "up":
                 return
-            sdp = self.sdp().replace("a=sendrecv", "a=sendonly" if on else "a=sendrecv")
+            sdp = self.sdp().replace("a=sendrecv", "a=" + mode if on else "a=sendrecv")
+            self.held = on
             self.send("INVITE", (), sdp)
             self.note("hold" if on else "resume")
 
@@ -316,12 +371,13 @@ class Call:
                 return
             if method == "INVITE":
                 number = _cseq_number(headers)
-                self.send("ACK", cseq=number)                      # every final response needs an ACK
+                if code == 200:                                    # the ACK already needs both
+                    self.remote_tag = _tag(headers["to"][0])
+                    self.remote_target = _uri((headers.get("contact") or [""])[0]) or self.remote_target
+                self.send("ACK", cseq=number, success=code == 200)   # every final response needs an ACK
                 if number != self._invite_cseq or self.state == "ended":
                     return                                         # retransmitted final response
                 if code == 200:
-                    self.remote_tag = _tag(headers["to"][0])
-                    self.remote_target = _uri((headers.get("contact") or [""])[0])
                     self.set_peer(body)
                     self.state = "up"
                     self.note("answered")
@@ -384,7 +440,11 @@ class Call:
                 text = DTMF_DIGITS[digit] if digit < len(DTMF_DIGITS) else "?"
                 if flags & 0x80 and text != self.digits[-1:]:
                     self.digits += text
-        if self.state != "up" or not self.peer:
+            elif len(packet) > 12 and packet[1] & 0x7F == AUDIO_PT:
+                with self.phone.lock:
+                    self.audio += packet[12:]
+                    del self.audio[:-60 * 8000]
+        if self.state != "up" or not self.peer or self.held:       # a held call sends nothing
             return
         if self.dtmf:
             index = self._dtmf_i
@@ -400,7 +460,7 @@ class Call:
                 self.dtmf.pop(0)
                 self._dtmf_i = 0
         else:
-            self._emit(AUDIO_PT, TONE, self.ts, False)      # 440 Hz test tone
+            self._emit(AUDIO_PT, self.phone.tone, self.ts, False)
             self.ts += 160
 
     def _emit(self, payload_type, payload, ts, marker):
@@ -414,8 +474,10 @@ class Call:
 class Phone:
     """A virtual SIP endpoint: registers, then answers or places calls."""
 
-    def __init__(self, user, port, password=PASSWORD, auto_answer_delay=1.0):
+    def __init__(self, user, port, password=PASSWORD, auto_answer_delay=1.0, frequency=440):
         self.user, self.port, self.password = user, port, password
+        self.frequency, self.tone = frequency, tone(frequency)      # a tone of its own tells who is heard
+        self.identity = user                              # From of its calls (tests forge it)
         self.auto_answer_delay = auto_answer_delay        # seconds; None = answer by hand
         self.lock = threading.RLock()
         self.calls = {}                                   # call-id -> Call
@@ -463,9 +525,9 @@ class Phone:
         """Unregister, hang every call up and release the socket, so the port can be reused."""
         if not self.running:
             return
-        self.running = False
         self.hangup_all()
         self._register(0)
+        self.running = False              # only now: the receive thread must still read the replies
         self.registered.clear()
         if self in _phones:
             _phones.remove(self)
