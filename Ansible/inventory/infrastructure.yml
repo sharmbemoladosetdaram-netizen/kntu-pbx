@@ -1,10 +1,17 @@
+---
+# Inventory for the host preparation only (the same host as pbx.yml).
+# Give the address and the login on the command line (or replace the values, or use one of the
+# environments development/ staging/ production/ in this directory):
+#   ansible-playbook -i Ansible/inventory/infrastructure.yml -e pbx_host=192.0.2.10 -e pbx_user=root Ansible/playbook/infrastructure.yml
+# Password logins: --ask-pass --ask-become-pass; never write a password into this file.
 all:
   children:
     pbx_servers:
       hosts:
         server1:
-          ansible_host: {{ server1_ip }}
-          ansible_user: {{ server1_user }}
+          ansible_host: "{{ pbx_host }}"
+          fs_internal_ip: "{{ pbx_internal_ip | default(pbx_host) }}"   # address FreeSWITCH announces to the phones
+          ansible_user: "{{ pbx_user | default('root') }}"
       vars:
         freeswitch_sip_log_path: /var/log/freeswitch/freeswitch.log
         fail2ban_sip_maxretry: 5
@@ -12,5 +19,4 @@ all:
         fail2ban_sip_bantime: 3600
         # Change to "firewalld-rich-rule", "iptables-multiport", or "nftables-multiport" per host firewall
         fail2ban_sip_banaction: nftables-multiport
-        fail2ban_sip_action: "%(banaction)s[name=freeswitch-sip, port=\"5060,5080,5061,5081\", protocol=udp]"
         security_log_rotate_days: 14

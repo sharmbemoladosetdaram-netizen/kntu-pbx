@@ -1,0 +1,23 @@
+---
+# Production. All settings with their defaults: playbook/roles/kntu_defaults/defaults/main.yml
+kntu_environment: production
+hold_audio_mode: announcement_then_moh
+call_history_days: 180
+
+# Alert thresholds
+alert_concurrent_calls_threshold: 50
+alert_call_failure_percent: 50
+alert_cpu_percent: 90
+alert_memory_percent: 90
+alert_disk_percent: 85
+
+# E-mail: set these (user name and password in vault.yml), then alert_email_enabled: true
+alert_email_enabled: false
+alert_email_smtp_host: ""
+alert_email_smtp_port: 587
+alert_email_smtp_tls: starttls
+alert_email_from: ""
+alert_email_recipients: []
+alert_email_test_recipient: ""
+alert_email_min_severity: warning
+alert_email_cooldown_minutes: 30

@@ -2,6 +2,9 @@
 *.retry
 ansible.log
 Ansible/inventory/*.local.yml
+Ansible/inventory/*/*.local.yml
+# only after `ansible-vault encrypt`: git add -f
+Ansible/inventory/**/vault.yml
 
 # Sensitive variables and secrets
 secrets.yml

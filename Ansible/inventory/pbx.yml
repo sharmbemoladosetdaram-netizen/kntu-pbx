@@ -1,14 +1,14 @@
+---
+# Inventory for a single PBX host.
+# Give the address and the login on the command line (or replace the values, or use one of the
+# environments development/ staging/ production/ in this directory):
+#   ansible-playbook -i Ansible/inventory/pbx.yml -e pbx_host=192.0.2.10 -e pbx_user=root Ansible/playbook/site.yml
+# Password logins: --ask-pass --ask-become-pass; never write a password into this file.
 all:
   children:
     pbx_servers:
       hosts:
         server1:
-          ansible_host: {{ ansible_host }} # sample 217.60.5.27
-          fs_internal_ip : {{ ansible_internal_ip }} # sample root
-          ansible_user: {{ ansible_user }} # sample root
-          ansible_password: {{ ansible_password }}
-          ansible_become_pass: {{ ansible_become_pass }}
-      vars:
-        project_dir: "/opt/kntu-pbx"
-        freeswitch_version: "1.10.11"
-        pwsh_version: "7.4.2"
+          ansible_host: "{{ pbx_host }}"
+          fs_internal_ip: "{{ pbx_internal_ip | default(pbx_host) }}"   # address FreeSWITCH announces to the phones
+          ansible_user: "{{ pbx_user | default('root') }}"

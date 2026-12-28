@@ -1,0 +1,6 @@
+---
+# Development: e-mails off, short retention. All settings: playbook/roles/kntu_defaults/defaults/main.yml
+kntu_environment: development
+backup_keep: 3
+call_history_days: 14
+alert_email_enabled: false

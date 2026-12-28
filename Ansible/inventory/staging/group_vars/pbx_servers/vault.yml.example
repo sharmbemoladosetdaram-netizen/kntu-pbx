@@ -1,0 +1,10 @@
+---
+# Secrets of this environment. Copy to vault.yml, fill in and encrypt - git ignores vault.yml; an encrypted one can be
+# committed with git add -f:
+#   cp vault.yml.example vault.yml && ansible-vault encrypt vault.yml
+# esl_password, grafana_admin_password and alert_email_token are generated on the control machine
+# (Ansible/credentials/) when they are not set here.
+alert_email_smtp_username: ""
+alert_email_smtp_password: ""
+# esl_password: ""
+# grafana_admin_password: ""
