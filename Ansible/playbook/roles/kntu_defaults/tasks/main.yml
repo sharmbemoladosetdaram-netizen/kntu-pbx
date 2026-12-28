@@ -1,0 +1,41 @@
+---
+# Settings that would only fail half-way through a deployment are checked first.
+- name: Check the PBX settings
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - hold_audio_mode in ['announcement_once', 'announcement_repeat', 'moh', 'announcement_then_moh']
+      - hold_announcement_pause_ms | int > 0
+      - hold_announcement_file == '' or hold_announcement_file is file
+      - hold_music_stream is match('^[a-z_]+://[^!]+$')
+      - esl_port | int > 0
+      - call_history_days | int > 0
+    fail_msg: "Invalid setting, see the failed condition; the settings are described in roles/kntu_defaults/defaults/main.yml"
+  tags: [always, validate]
+
+- name: Check the Event Socket password
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - esl_password | length >= 12
+      - esl_password != 'ClueCon'
+      - esl_password is match('^[A-Za-z0-9_.-]+$')
+    fail_msg: "esl_password needs at least 12 characters of A-Z a-z 0-9 _ . -"
+  no_log: true
+  tags: [always, validate]
+
+- name: Check the e-mail settings
+  ansible.builtin.assert:
+    quiet: true
+    that:
+      - alert_email_smtp_host | length > 0
+      - alert_email_from is match('^[^@\s]+@[^@\s]+$')
+      - alert_email_recipients is not string and alert_email_recipients | length > 0
+      - alert_email_test_recipient is match('^[^@\s]+@[^@\s]+$')
+      - alert_email_smtp_tls in ['starttls', 'ssl', 'none']
+      - alert_email_min_severity in ['info', 'warning', 'critical']
+    fail_msg: >-
+      alert_email_enabled is true, so alert_email_smtp_host, alert_email_from, alert_email_recipients (a list)
+      and alert_email_test_recipient must be set
+  when: alert_email_enabled | bool
+  tags: [always, validate]

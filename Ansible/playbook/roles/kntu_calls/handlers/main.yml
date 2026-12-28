@@ -1,0 +1,7 @@
+---
+- name: Restart call tracking
+  ansible.builtin.systemd:
+    name: kntu-pbx-calls
+    state: restarted
+    daemon_reload: true
+  when: not ansible_check_mode

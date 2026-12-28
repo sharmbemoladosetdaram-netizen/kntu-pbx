@@ -1,0 +1,23 @@
+# {{ ansible_managed }}
+[Unit]
+Description=KNTU PBX call tracking and call control
+After=network-online.target kntu-pbx-core.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/kntu-pbx-calls serve
+Restart=always
+RestartSec=3
+RuntimeDirectory=kntu-pbx-calls
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/kntu-pbx/calls {{ metrics_dir }}
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

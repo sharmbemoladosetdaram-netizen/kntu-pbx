@@ -1,8 +1,8 @@
 version: '3.8'
 services:
   freeswitch:
-    image: docker.io/safarov/freeswitch:latest
-    container_name: kntu_pbx_core
+    image: "{{ pbx_image }}"
+    container_name: "{{ pbx_container }}"
     network_mode: "host"
     restart: unless-stopped
     command: ["freeswitch", "-nonat"]
@@ -15,6 +15,7 @@ services:
       TZ: "<+0330>-3:30"
     volumes:
       - ./freeswitch:/etc/freeswitch:Z
+      - ./fs_cli.conf:/etc/fs_cli.conf:ro,Z
       # FreeSWITCH log + CDRs on the host: read by Fail2Ban, Grafana Alloy and the backup job
       - /var/log/freeswitch:/var/log/freeswitch:z
       - db_data:/var/lib/freeswitch/db

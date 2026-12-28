@@ -1,0 +1,5 @@
+{{ {
+  'esl_host': '127.0.0.1' if esl_listen_ip in ['0.0.0.0', '::'] else esl_listen_ip,
+  'esl_port': esl_port | int, 'esl_password': esl_password,
+  'metrics_file': metrics_dir ~ '/kntu_pbx_calls.prom', 'retention_days': call_history_days | int
+} | to_nice_json }}

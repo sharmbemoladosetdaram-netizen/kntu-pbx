@@ -1,0 +1,11 @@
+<configuration name="event_socket.conf" description="Socket Client">
+  <settings>
+    <!-- Rendered by Ansible (deploy_pbx.yml): esl_listen_ip, esl_port, esl_password -->
+    <param name="nat-map" value="false"/>
+    <param name="listen-ip" value="{{ esl_listen_ip }}"/>
+    <param name="listen-port" value="{{ esl_port }}"/>
+    <param name="password" value="{{ esl_password }}"/>
+    <!-- Only local processes may connect, also when esl_listen_ip is opened to other interfaces. -->
+    <param name="apply-inbound-acl" value="loopback.auto"/>
+  </settings>
+</configuration>

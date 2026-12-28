@@ -3,10 +3,10 @@
   hosts: pbx_servers
   become: true
 
+  roles:
+    - kntu_defaults      # settings and their defaults: roles/kntu_defaults/defaults/main.yml
+
   vars:
-    pbx_dir: /opt/kntu-pbx-core
-    pbx_container: kntu_pbx_core
-    pbx_backup_dir: "{{ backup_dir | default('/var/backups/kntu-pbx') }}"
     redeployed: false          # set to true below when the configuration / container was replaced
 
   tasks:
@@ -48,7 +48,9 @@
     - name: Start with an empty staging directory
       ansible.builtin.file:
         path: "{{ pbx_dir }}/.staging"
-        state: "{{ 'directory' if ansible_check_mode else 'absent' }}"
+        state: absent
+      check_mode: false          # staging really happens in check mode too: only then the comparison
+      changed_when: false        # below tells whether the container would be recreated
 
     - name: Create the staging directory
       ansible.builtin.file:
@@ -66,6 +68,7 @@
         dest: "{{ pbx_dir }}/.staging/"
         owner: root
         group: root
+      check_mode: false
       changed_when: false          # bookkeeping: the compare task below reports the real difference
 
     - name: Render the internal SIP profile into the staging directory
@@ -75,28 +78,74 @@
         owner: root
         group: root
         mode: "0664"
+      check_mode: false
       changed_when: false          # bookkeeping: part of the staged tree
+
+    - name: Render the Event Socket settings into the staging directory
+      ansible.builtin.template:
+        src: ../templates/event_socket.conf.xml.j2
+        dest: "{{ pbx_dir }}/.staging/freeswitch/autoload_configs/event_socket.conf.xml"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      check_mode: false
+      changed_when: false
+
+    # staged too, so that a recreated container starts with the right hold audio
+    - name: Render the hold audio into the staging directory
+      ansible.builtin.template:
+        src: ../templates/hold_audio.xml.j2
+        dest: "{{ pbx_dir }}/.staging/freeswitch/kntu_hold/hold_audio.xml"
+        owner: root
+        group: root
+        mode: "0644"
+      check_mode: false
+      changed_when: false
+
+    - name: Copy the hold announcement into the staging directory
+      ansible.builtin.copy:
+        src: "{{ hold_announcement_file }}"
+        dest: "{{ pbx_dir }}/.staging/freeswitch/kntu_hold/announcement.wav"
+        owner: root
+        group: root
+        mode: "0644"
+      when: hold_announcement_file != ''
+      check_mode: false
+      changed_when: false
 
     - name: Compare the staged configuration with the deployed one
       # "same": nothing differs -> the container is left alone (no dropped calls, changed=0).
       # "changed": a file differs or the deployed tree has a file that is no longer shipped.
-      # freeswitch.xml.fsxml and tls/ are written by FreeSWITCH itself and are not compared.
+      # freeswitch.xml.fsxml and tls/ are written by FreeSWITCH itself and are not compared; kntu_hold/
+      # is applied further down without a restart.
       ansible.builtin.shell: |
         live="{{ pbx_dir }}/freeswitch" stage="{{ pbx_dir }}/.staging/freeswitch"
         [ -d "$live" ] || { echo absent; exit 0; }
-        if diff -rq -x freeswitch.xml.fsxml -x tls "$live" "$stage" >/dev/null 2>&1; then echo same; else echo changed; fi
+        if diff -rq -x freeswitch.xml.fsxml -x tls -x kntu_hold "$live" "$stage" >/dev/null 2>&1; then echo same; else echo changed; fi
       register: config_compare
       changed_when: false
       check_mode: false
 
     - name: Install podman-compose.yml
-      ansible.builtin.copy:
+      ansible.builtin.template:
         src: "{{ playbook_dir }}/../files/podman-compose.yml"
         dest: "{{ pbx_dir }}/podman-compose.yml"
         owner: root
         group: root
         mode: '0644'
       register: compose_file
+
+    # Mounted as /etc/fs_cli.conf: `podman exec ... fs_cli -x` logs in without a password on the command line
+    - name: Install the fs_cli login
+      ansible.builtin.template:
+        src: ../templates/fs_cli.conf.j2
+        dest: "{{ pbx_dir }}/fs_cli.conf"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      register: fs_cli_login
 
     - name: Does the PBX container exist?
       ansible.builtin.command: podman container exists {{ pbx_container }}
@@ -106,7 +155,7 @@
       check_mode: false
 
     - name: Apply the configuration (recreates the PBX container - active calls are dropped)
-      when: config_compare.stdout | trim != 'same' or compose_file.changed | default(false)
+      when: config_compare.stdout | trim != 'same' or compose_file.changed | default(false) or fs_cli_login.changed | default(false)
       block:
         - name: Note that the PBX was redeployed
           ansible.builtin.set_fact:
@@ -133,10 +182,23 @@
             chdir: "{{ pbx_dir }}"
           changed_when: true
 
+    # --- hold audio: applied to the running PBX, no call is dropped ---
+    - name: Install the hold audio
+      ansible.builtin.copy:
+        src: "{{ pbx_dir }}/.staging/freeswitch/kntu_hold/"
+        dest: "{{ pbx_dir }}/freeswitch/kntu_hold/"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      when: not redeployed      # otherwise it was moved in place with everything else
+      notify: Reload the hold audio
+
     - name: Remove the staging directory
       ansible.builtin.file:
         path: "{{ pbx_dir }}/.staging"
         state: absent
+      check_mode: false
       changed_when: false
 
     # --- start on boot: podman has no daemon, so a systemd unit brings the stack back after a reboot ---
@@ -177,6 +239,21 @@
       delay: 2
       changed_when: false
       check_mode: false          # read-only
+
+    - name: Apply a changed hold audio now
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check that FreeSWITCH has a hold audio
+      ansible.builtin.command: podman exec {{ pbx_container }} fs_cli -x 'global_getvar kntu_hold_audio'
+      register: hold_audio_live
+      failed_when: hold_audio_live.rc != 0 or '://' not in hold_audio_live.stdout
+      changed_when: false
+      when: not ansible_check_mode
+
+    # --- call tracking, hold / resume / hang-up commands, call metrics ---
+    - name: Deploy the call tracking service
+      ansible.builtin.include_role:
+        name: kntu_calls
 
     - name: Check PBX core container status
       ansible.builtin.command: podman ps -f name={{ pbx_container }}
@@ -326,3 +403,11 @@
       run_once: true
       check_mode: false
       changed_when: false
+
+  handlers:
+    - name: Reload the hold audio
+      ansible.builtin.command: podman exec {{ pbx_container }} fs_cli -x '{{ item }}'
+      loop:
+        - reloadxml          # the next call uses it; calls in progress keep the previous audio
+      changed_when: true
+      when: not ansible_check_mode

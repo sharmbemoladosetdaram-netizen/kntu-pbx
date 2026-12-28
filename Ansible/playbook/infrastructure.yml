@@ -3,23 +3,8 @@
   hosts: pbx_servers
   become: true
 
-  vars:
-    freeswitch_sip_log_path: /var/log/freeswitch/freeswitch.log
-    fail2ban_sip_maxretry: 5
-    fail2ban_sip_findtime: 60
-    fail2ban_sip_bantime: 3600
-    # Change to "firewalld-rich-rule", "iptables-multiport", or "nftables-multiport" per host firewall
-    fail2ban_sip_banaction: nftables-multiport
-    fail2ban_sip_action: "%(banaction)s[name=freeswitch-sip, port=\"5060,5080,5061,5081\", protocol=udp]"
-    security_log_rotate_days: 14
-    # KPBX-35: rate limit on the SIP ports (nftables, per source address). A source that sends
-    # more than sip_ratelimit_pps packets per second (burst: up to sip_ratelimit_burst at once)
-    # has its excess packets dropped; ordinary phones use a few packets per call.
-    sip_ratelimit_pps: 30
-    sip_ratelimit_burst: 100
-    sip_ratelimit_window: 60          # seconds a rate-limited source is tracked
-    sip_ports: [5060, 5061, 5080, 5081]
-    sip_ratelimit_exempt: ["{{ fs_internal_ip | default(ansible_host) }}"]   # the PBX host itself
+  roles:
+    - kntu_defaults      # settings and their defaults: roles/kntu_defaults/defaults/main.yml
 
   tasks:
     # --- Debian / Ubuntu packages ---

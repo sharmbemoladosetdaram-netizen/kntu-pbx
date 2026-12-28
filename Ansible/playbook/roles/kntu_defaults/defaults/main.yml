@@ -1,0 +1,89 @@
+---
+# Every setting of the deployment with its default. Role defaults have the lowest precedence, so a
+# value from the inventory (group_vars / host_vars), the vault or -e always wins. (Up to sprint 4
+# most of these were play vars, which silently overrode the inventory.)
+
+# --- PBX container (deploy_pbx.yml) ---
+pbx_dir: /opt/kntu-pbx-core
+pbx_container: kntu_pbx_core
+pbx_image: docker.io/safarov/freeswitch:latest      # pin a digest in production
+pbx_backup_dir: "{{ backup_dir | default('/var/backups/kntu-pbx') }}"
+backup_keep: 14
+cdr_retention_days: 180
+
+# --- Event Socket (ESL) ---
+esl_listen_ip: 127.0.0.1
+esl_port: 8021
+# Generated once and kept in Ansible/credentials/ (git-ignored) unless set in the vault.
+esl_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../credentials/esl_password length=32 chars=ascii_letters,digits') }}"
+
+# --- what a caller hears while on hold ---
+#   announcement_once     the announcement once, then silence
+#   announcement_repeat   the announcement again and again, hold_announcement_pause_ms apart
+#   moh                   music only
+#   announcement_then_moh the announcement once, then music
+hold_audio_mode: announcement_then_moh
+hold_announcement_file: ""            # WAV (PCM, 16 bit, mono) on the control machine; empty = the shipped one
+hold_announcement_pause_ms: 10000
+hold_music_stream: local_stream://moh
+
+# --- call tracking service (kntu-pbx-calls) ---
+call_history_days: 180
+
+# --- SIP security (infrastructure.yml) ---
+freeswitch_sip_log_path: /var/log/freeswitch/freeswitch.log
+fail2ban_sip_maxretry: 5
+fail2ban_sip_findtime: 60
+fail2ban_sip_bantime: 3600
+# Change to "firewalld-rich-rule", "iptables-multiport", or "nftables-multiport" per host firewall
+fail2ban_sip_banaction: nftables-multiport
+fail2ban_sip_action: "%(banaction)s[name=freeswitch-sip, port=\"5060,5080,5061,5081\", protocol=udp]"
+security_log_rotate_days: 14
+# KPBX-35: rate limit on the SIP ports (nftables, per source address). A source that sends
+# more than sip_ratelimit_pps packets per second (burst: up to sip_ratelimit_burst at once)
+# has its excess packets dropped; ordinary phones use a few packets per call.
+sip_ratelimit_pps: 30
+sip_ratelimit_burst: 100
+sip_ratelimit_window: 60              # seconds a rate-limited source is tracked
+sip_ports: [5060, 5061, 5080, 5081]
+sip_ratelimit_exempt: ["{{ fs_internal_ip | default(ansible_host) }}"]   # the PBX host itself
+
+# --- monitoring (deploy_monitoring.yml) ---
+monitoring_dir: /opt/kntu-pbx-monitoring
+metrics_dir: /var/lib/kntu-pbx/metrics
+grafana_port: 3000
+grafana_admin_user: admin
+# If unset in the inventory / vault, a random one is generated once and kept in Ansible/credentials/.
+grafana_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../credentials/grafana_admin_password length=20 chars=ascii_letters,digits') }}"
+
+# --- alert rules (KPBX-57); the pbx_ names are the ones documented in sprint 4 ---
+alert_webhook_url: "{{ pbx_alert_webhook_url | default('') }}"      # additional receiver, e.g. a chat bridge
+alert_sip_errors_threshold: "{{ pbx_alert_sip_errors_threshold | default(20) }}"
+alert_sip_errors_window: "{{ pbx_alert_sip_errors_window | default(5) }}"      # minutes
+alert_concurrent_calls_threshold: 50
+alert_call_failure_percent: 50         # failed calls of all calls that ended in 15 minutes ...
+alert_call_failure_min_calls: 10       # ... when there were at least this many
+alert_callcontrol_failures_threshold: 3   # failed hold / resume / hang-up commands in 5 minutes
+alert_registration_drop_percent: 50    # registered devices lost, compared with the last hour's maximum
+alert_registration_min_devices: 4      # ... when there were at least this many
+alert_cpu_percent: 90
+alert_memory_percent: 90
+alert_disk_percent: 85
+
+# --- e-mail notifications (kntu-pbx-alertd) ---
+alert_email_enabled: false
+alert_email_smtp_host: ""
+alert_email_smtp_port: 587
+alert_email_smtp_tls: starttls         # starttls | ssl | none (none: no user name and password allowed)
+alert_email_smtp_ca_file: ""           # CA of a private mail server; empty = the system's CAs
+alert_email_smtp_username: ""
+alert_email_smtp_password: ""          # vault only, never in a plain file
+alert_email_from: ""
+alert_email_recipients: []
+alert_email_test_recipient: ""         # receives `kntu-pbx-alertctl test`, nothing else
+alert_email_min_severity: warning      # info | warning | critical
+alert_email_cooldown_minutes: 30       # one mail per alert in this time
+alert_email_send_resolved: true
+alert_email_max_per_hour: 30
+alert_email_port: 9099                 # 127.0.0.1 only
+alert_email_token: "{{ lookup('ansible.builtin.password', playbook_dir ~ '/../credentials/alertd_token length=40 chars=ascii_letters,digits') }}"
