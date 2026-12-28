@@ -1,6 +1,7 @@
 <extension name="voicemail_disabled">
   <condition field="destination_number" expression="^VM_GATE_(\d+)_off$">
-    <action application="hangup" data="NORMAL_CLEARING"/>
+    <!-- why the last device did not take the call (declined, busy, no answer): for the caller, the CDR and kntu-pbx-calls -->
+    <action application="hangup" data="${originate_disposition}"/>
   </condition>
 </extension>
 

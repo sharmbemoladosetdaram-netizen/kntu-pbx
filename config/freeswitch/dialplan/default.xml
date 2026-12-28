@@ -193,5 +193,12 @@
       </condition>
     </extension>
 
+    <!-- Must stay last: nothing above handles the number. Without this the call would end as NORMAL_CLEARING. -->
+    <extension name="unknown_number">
+      <condition field="destination_number" expression="^.+$">
+        <action application="hangup" data="NO_ROUTE_DESTINATION"/>
+      </condition>
+    </extension>
+
   </context>
 </include>

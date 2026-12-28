@@ -220,6 +220,21 @@ def test_calls_that_are_not_answered_are_recorded(pbx, abcd, cli):
     assert record(cli, pbx, A, "ENDED")["answered_at"] is None
 
 
+def test_a_declined_call_and_an_unknown_number_are_told_apart(pbx, abcd, cli):
+    """Without voicemail the caller, the CDR and the tracker get the real reason."""
+    pbx.fs(f"db insert/kaman_vm_enabled/{B}/off")
+    try:
+        call = abcd[A].invite(B)
+        assert pbx.wait_until(lambda: abcd[B].last_offer and abcd[B].last_offer.state == "ringing", 10)
+        abcd[B].last_offer.hangup()
+        assert pbx.wait_until(lambda: call.state == "ended", 10), call.events
+        assert record(cli, pbx, A, "REJECTED")["hangup_cause"] == "CALL_REJECTED"
+    finally:
+        pbx.fs(f"db delete/kaman_vm_enabled/{B}")
+    abcd[A].invite("7777777")
+    assert record(cli, pbx, A, "FAILED", "7777777")["hangup_cause"] == "NO_ROUTE_DESTINATION"
+
+
 def test_hold_resume_and_hangup_from_the_command_line(pbx, abcd, cli):
     a, b_a = talk(pbx, abcd[A], abcd[B], B)
     call = record(cli, pbx, A, "ACTIVE")["id"]
