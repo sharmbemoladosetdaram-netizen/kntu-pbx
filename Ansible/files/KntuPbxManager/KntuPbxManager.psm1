@@ -395,6 +395,7 @@ function Set-FsSequentialHunt {
         @{ app = "set";    data = "group_confirm_file=$ConfirmFile" }
         @{ app = "set";    data = "continue_on_fail=$ContinueOnFail" }
         @{ app = "set";    data = "hangup_after_bridge=true" }
+        @{ app = "export"; data = "hold_music=`$`${kntu_hold_audio}" }      # what a party on hold hears
         @{ app = "set";    data = "seq_contacts=`${lua($LuaScriptPath `${destination_number} `${domain_name})}" }
         @{ app = "bridge"; data = "{$bridgeOptions}`${seq_contacts}" }
         @{ app = "set";    data = "vm_state=`${cond('`${db(select/$VoicemailRealm/`${destination_number})}' == 'off' ? off : on)}" }
