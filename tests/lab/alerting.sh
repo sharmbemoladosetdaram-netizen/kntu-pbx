@@ -1,6 +1,6 @@
 #!/bin/sh
 # End-to-end test of the alerting: real Prometheus, Loki and Grafana with the provisioned rules, the
-# alert mailer and a local SMTP server. No mail leaves the lab. Takes about 8 minutes, because the
+# alert mailer and a local SMTP server. No mail leaves the lab. Takes about 20 minutes, because the
 # rules wait as long as in production.   Usage: tests/lab/alerting.sh
 set -eu
 cd "$(dirname "$0")/../.."
@@ -26,7 +26,7 @@ ansible-playbook tests/lab/render_alerting.yml -e lab_dir="$dir" -e ansible_host
     "alert_email_test_recipient": "qa@example.org"}' >"$dir/render.log" || { cat "$dir/render.log"; exit 1; }
 
 $engine run -d --name kntu-alert-lab -v "$repo:/repo:ro" -v "$dir:/lab" -e KNTU_ALERTD_CONFIG=/lab/alertd.json \
-    -e PYTHONDONTWRITEBYTECODE=1 "$python" sleep 1200 >/dev/null
+    -e PYTHONDONTWRITEBYTECODE=1 "$python" sleep 2400 >/dev/null
 net="--network container:kntu-alert-lab"
 $engine run -d --name kntu-alert-loki $net -v "$repo/Ansible/files/monitoring/loki/loki-config.yml:/etc/loki/loki-config.yml:ro" \
     "$loki" -config.file=/etc/loki/loki-config.yml >/dev/null
