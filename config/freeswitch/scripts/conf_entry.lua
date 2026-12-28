@@ -18,6 +18,9 @@ local pin_tries, pin_timeout = 3, 8000
 local room = session:getVariable("conf_room")
 local pin = session:getVariable("conf_pin")
 local caller = session:getVariable("caller_id_number")
+-- The extension that logged in. The caller ID comes from the From header, which every phone can set to
+-- the number of a moderator, so it must not decide who gets in without a PIN.
+local login = session:getVariable("user_name")
 local domain = session:getVariable("domain_name")
 local conference = room .. "-" .. domain
 
@@ -46,11 +49,14 @@ end
 local moderators = db_select("kaman_conf_moderators", room)
 
 local function is_moderator()
-	if caller == room then
+	if not login then
+		return false
+	end
+	if login == room then
 		return true
 	end
 	for number in string.gmatch(moderators, "[^,%s]+") do
-		if number == caller then
+		if number == login then
 			return true
 		end
 	end

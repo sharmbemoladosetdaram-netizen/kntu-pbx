@@ -151,6 +151,18 @@ def test_members_wait_for_the_moderator(pbx, phones, rooms):
     assert call.state == "up" and mod_call.state == "up"
 
 
+def test_a_forged_caller_id_does_not_make_a_moderator(pbx, phones, rooms):
+    """The From header is chosen by the caller; only the extension that logged in counts."""
+    room, _ = rooms(ROOM, moderators="1017")
+    intruder = phones("1018")
+    intruder.identity = "1017"
+    call = intruder.invite(room)
+    assert wait(pbx, lambda: call.state == "up", 20), events(call)
+    # long enough for the "conference created" prompt that a moderator hears before joining
+    joined = wait(pbx, lambda: call.state != "up" or conf_info(pbx, room_name(pbx, room)), 10)
+    assert not joined or call.state != "up", "joined as a moderator without the PIN"
+
+
 def test_pin_room_cannot_shadow_an_extension(pbx, phones):
     """A PIN stored for an extension number does not turn the extension into a conference room:
     the phone rings normally (the room lookup only covers 30XX)."""
