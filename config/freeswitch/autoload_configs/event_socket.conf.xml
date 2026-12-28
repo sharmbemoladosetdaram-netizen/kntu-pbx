@@ -1,12 +1,11 @@
 <configuration name="event_socket.conf" description="Socket Client">
   <settings>
     <param name="nat-map" value="false"/>
-    <param name="listen-ip" value="::"/>
+    <param name="listen-ip" value="127.0.0.1"/>
     <param name="listen-port" value="8021"/>
     <param name="password" value="ClueCon"/>
-    <!-- Event Socket is reachable on every interface (host networking). Only local processes may connect:
-         loopback.auto is FreeSWITCH's default when the parameter is absent, set here explicitly so the
-         restriction does not depend on a default. Change the password before production use. -->
+    <!-- NOT the deployed file: deploy_pbx.yml renders Ansible/templates/event_socket.conf.xml.j2 over it,
+         with a generated password. -->
     <param name="apply-inbound-acl" value="loopback.auto"/>
     <!--<param name="stop-on-bind-error" value="true"/>-->
   </settings>
